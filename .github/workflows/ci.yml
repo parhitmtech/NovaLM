@@ -22,3 +22,29 @@ jobs:
         run: cargo clippy --release --all-targets -- -D warnings
       - name: Test
         run: cargo test --release
+
+  # The model itself: SmolLM2-135M fetched from the Hugging Face Hub (cached between runs), converted, and compared
+  # with transformers' numbers (tests/fixtures/smollm2-135m.json): token ids, logits, greedy tokens
+  smollm2:
+    name: SmolLM2-135M against transformers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup update stable && rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: models/SmolLM2-135M
+          key: smollm2-135m-safetensors-v1
+      - name: Build
+        run: cargo build --release
+      - name: Fetch
+        run: test -f models/SmolLM2-135M/model.safetensors || target/release/novalm fetch HuggingFaceTB/SmolLM2-135M models/SmolLM2-135M
+      - name: Convert and verify
+        run: |
+          target/release/novalm convert models/SmolLM2-135M smollm2-135m.nvw
+          target/release/novalm verify smollm2-135m.nvw models/SmolLM2-135M
+      - name: Compare with transformers
+        run: NOVALM_MODEL=smollm2-135m.nvw cargo test --release --test smollm2 -- --nocapture
+      - name: Generate
+        run: target/release/novalm generate smollm2-135m.nvw "Once upon a time, there was a" --tokens 32

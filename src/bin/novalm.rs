@@ -4,12 +4,16 @@
 //!   novalm convert models/SmolLM2-135M smollm2-135m.nvw [--f32]     safetensors, config and tokenizer to one .nvw file
 //!   novalm info smollm2-135m.nvw                                    what the file holds, and how long opening it took
 //!   novalm verify smollm2-135m.nvw [models/SmolLM2-135M]            checksums; and every tensor against the safetensors
+//!   novalm generate smollm2-135m.nvw "Once upon a time" [--tokens 64]   greedy text, and how fast
 //!
 //! fetch uses curl (NovaLM has no dependencies, so no TLS of its own); a gated model needs HF_TOKEN set.
 
 use novalm::json::Json;
+use novalm::model::argmax;
 use novalm::safetensors::SafeTensors;
 use novalm::weights::{self, Dtype, WeightsFile};
+use novalm::{KvCache, Model, Tokenizer};
+use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
@@ -27,8 +31,10 @@ fn main() {
         ["info", file] => info(Path::new(file)),
         ["verify", file] => verify(Path::new(file), None),
         ["verify", file, dir] => verify(Path::new(file), Some(Path::new(dir))),
+        ["generate", file, prompt] => generate(Path::new(file), prompt, 64),
+        ["generate", file, prompt, "--tokens", n] => n.parse().map_err(Into::into).and_then(|n| generate(Path::new(file), prompt, n)),
         _ => Err(
-            "usage: novalm fetch REPO DIR | convert DIR OUT.nvw [--f32] | info FILE.nvw | verify FILE.nvw [DIR]".into(),
+            "usage: novalm fetch REPO DIR | convert DIR OUT.nvw [--f32] | info FILE.nvw | verify FILE.nvw [DIR] | generate FILE.nvw PROMPT [--tokens N]".into(),
         ),
     };
     if let Err(e) = result {
@@ -145,6 +151,49 @@ fn verify(file: &Path, dir: Option<&Path>) -> Result<()> {
     println!(
         "all {checked} tensors, the configuration and the tokenizer are the same as in {}",
         dir.display()
+    );
+    Ok(())
+}
+
+fn generate(file: &Path, prompt: &str, tokens: usize) -> Result<()> {
+    let t0 = Instant::now();
+    let model = Model::new(WeightsFile::open(file)?)?;
+    let tokenizer = Tokenizer::from_json(model.weights().tokenizer()?)?;
+    let loaded = t0.elapsed().as_secs_f64();
+    let ids = tokenizer.encode(prompt);
+    if ids.is_empty() {
+        return Err("the prompt has no tokens".into());
+    }
+    let mut cache = KvCache::new(&model.config, ids.len() + tokens);
+    let t0 = Instant::now();
+    let mut logits = model.prefill(&ids, &mut cache).pop().unwrap();
+    let prefill = t0.elapsed().as_secs_f64();
+    print!("{prompt}");
+    let t0 = Instant::now();
+    let mut out = Vec::new();
+    for _ in 0..tokens {
+        let next = argmax(&logits) as u32;
+        if Some(next) == model.config.eos {
+            break;
+        }
+        // print what the tokens so far decode to, beyond what was printed: a character may span tokens
+        let before = tokenizer.decode(&out, false);
+        out.push(next);
+        let after = tokenizer.decode(&out, false);
+        print!("{}", after.strip_prefix(&before).unwrap_or(""));
+        std::io::stdout().flush()?;
+        logits = model.forward(next, &mut cache);
+    }
+    let decode = t0.elapsed().as_secs_f64();
+    eprintln!(
+        "\n\n[loaded in {:.0} ms; {} prompt tokens in {:.2} s; {} tokens at {:.1} tokens/s; KV cache {:.1} MiB for {} tokens]",
+        loaded * 1000.0,
+        ids.len(),
+        prefill,
+        out.len(),
+        out.len() as f64 / decode,
+        cache.bytes() as f64 / 1048576.0,
+        cache.capacity
     );
     Ok(())
 }

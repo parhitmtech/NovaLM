@@ -5,13 +5,21 @@
 //! - [`weights`] is Nova's own, `.nvw`: one file holding a model's tensors, configuration and tokenizer, each tensor a
 //!   page-aligned section with a checksum, opened by mapping it into memory.
 //!
+//! L2, inference:
+//! - [`tokenizer`] is byte-level BPE from a model's tokenizer.json;
+//! - [`model`] is the Llama forward pass (RoPE, RMSNorm, grouped-query attention, SwiGLU) on a mapped weights file.
+//!
 //! No dependencies: NovaLM is compiled into Nova's runtime, as NovaDB is, so using it downloads nothing.
 
 pub mod json;
 mod map;
+pub mod model;
 pub mod safetensors;
+pub mod tokenizer;
 pub mod weights;
 
+pub use model::{Config, KvCache, Model};
+pub use tokenizer::Tokenizer;
 pub use weights::{Dtype, TensorRef, WeightsFile};
 
 use std::fmt;

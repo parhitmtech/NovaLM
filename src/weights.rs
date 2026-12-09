@@ -139,7 +139,7 @@ pub struct TensorRef<'a> {
     pub bytes: &'a [u8],
 }
 
-impl TensorRef<'_> {
+impl<'a> TensorRef<'a> {
     pub fn len(&self) -> usize {
         self.bytes.len() / self.dtype.size()
     }
@@ -157,6 +157,26 @@ impl TensorRef<'_> {
             Dtype::F16 => f16_to_f32(u16::from_le_bytes([b[2 * i], b[2 * i + 1]])),
             Dtype::U8 => b[i] as f32,
         }
+    }
+
+    /// The tensor where it lies, as f32: when it is f32 and aligned (a mapped section is page-aligned)
+    pub fn f32s(&self) -> Option<&'a [f32]> {
+        self.view::<f32>(Dtype::F32)
+    }
+
+    /// The tensor where it lies, as the bits of its bf16 values: when it is bf16 and aligned
+    pub fn u16s(&self) -> Option<&'a [u16]> {
+        self.view::<u16>(Dtype::BF16)
+    }
+
+    fn view<T>(&self, dtype: Dtype) -> Option<&'a [T]> {
+        let aligned = (self.bytes.as_ptr() as usize).is_multiple_of(align_of::<T>());
+        if self.dtype != dtype || !aligned || cfg!(target_endian = "big") {
+            return None;
+        }
+        // SAFETY: the bytes are aligned for T, a whole number of T (the section's length is its shape times T's
+        // size), live as long as 'a, and any bit pattern is a valid f32 or u16
+        Some(unsafe { std::slice::from_raw_parts(self.bytes.as_ptr().cast::<T>(), self.bytes.len() / size_of::<T>()) })
     }
 
     /// The whole tensor as f32
