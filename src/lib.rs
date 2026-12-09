@@ -1,0 +1,42 @@
+//! NovaLM: language-model weights, inference and a paged KV cache for the Nova language (docs/DESIGN.md).
+//!
+//! L1, model weights:
+//! - [`safetensors`] reads the format models are published in on the Hugging Face Hub;
+//! - [`weights`] is Nova's own, `.nvw`: one file holding a model's tensors, configuration and tokenizer, each tensor a
+//!   page-aligned section with a checksum, opened by mapping it into memory.
+//!
+//! No dependencies: NovaLM is compiled into Nova's runtime, as NovaDB is, so using it downloads nothing.
+
+pub mod json;
+mod map;
+pub mod safetensors;
+pub mod weights;
+
+pub use weights::{Dtype, TensorRef, WeightsFile};
+
+use std::fmt;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// Reading or writing a file failed: the file and the system's reason
+    Io(String),
+    /// A file that is not what it should be (not safetensors, not a weights file, damaged): what is wrong with it
+    Format(String),
+}
+
+impl Error {
+    pub(crate) fn io(path: &std::path::Path, e: std::io::Error) -> Error {
+        Error::Io(format!("{}: {e}", path.display()))
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Io(why) => write!(f, "{why}"),
+            Error::Format(why) => write!(f, "{why}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}

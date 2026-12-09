@@ -1,0 +1,17 @@
+[package]
+name = "novalm"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Language-model weights, inference and a paged KV cache for Nova, with no dependencies"
+repository = "https://github.com/parhitmtech/NovaLM"
+
+# No dependencies, on purpose: NovaLM is compiled into Nova's runtime, so nothing is downloaded to use it
+
+[[bin]]
+name = "novalm"
+path = "src/bin/novalm.rs"
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
