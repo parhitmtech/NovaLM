@@ -41,11 +41,47 @@ let embed = model.tensor("model.embed_tokens.weight").unwrap();  // [49152, 576]
 let row = (0..576).map(|j| embed.get(5 * 576 + j)).collect::<Vec<f32>>();
 ```
 
+## L2: inference, checked against transformers
+
+The Llama forward pass (`src/model.rs`): RMSNorm, rotary positions, grouped-query attention, a SwiGLU MLP, tied
+embeddings. It reads the weights where they lie in the mapped file, bf16 widened to f32 as it is read, in f32
+arithmetic, one token at a time. The tokenizer (`src/tokenizer.rs`) is byte-level BPE from the model's
+tokenizer.json: special tokens, digits split, GPT-2's pre-tokenizer pattern, merges by rank.
+
+```
+novalm generate smollm2-135m.nvw "Once upon a time, there was a" --tokens 48
+```
+
+> Once upon a time, there was a little girl named Lily. She lived in a big house with her family, but she didn't
+> have many toys to play with. One day, her mom told her that she could go to a special place called a "school" to learn
+
+**Checked, not trusted.** `scripts/reference.py` runs Hugging Face transformers (torch 2.15, float32) on the same
+weights and writes `tests/fixtures/smollm2-135m.json`. `tests/smollm2.rs` compares, and CI runs it on every push
+(the model fetched and cached):
+
+| | Result |
+| --- | --- |
+| Token ids, 7 strings (Unicode, emoji, digits, contractions, code, chat special tokens) | all identical, and decoded back to the same text |
+| Most likely next token at every position of 3 prompts | all identical |
+| The 20 largest logits at each prompt's last position | largest difference 2.2e-5 |
+| Greedy continuations, 24 tokens for each prompt | all identical |
+
+The bf16 file and the f32 file give the same results. One thread, Intel Core Ultra 7 155H in WSL:
+
+| Weights | Loaded | Decoding |
+| --- | ---: | ---: |
+| bf16 (259 MiB) | 56 ms | 43.6 tokens/s |
+| f32 (515 MiB) | 58 ms | 26.9 tokens/s |
+
+Decoding is bound by memory bandwidth: every token reads every weight once, so bf16, half the bytes, is faster even
+though each weight is widened to f32 as it is read.
+
+The KV cache here is contiguous, allocated for the longest sequence up front: the baseline for L3.
+
 ## Next
 
 | | |
 | --- | --- |
-| L2 | The Llama forward pass, the BPE tokenizer and generation, checked against Hugging Face transformers |
 | L3 | A paged KV cache: blocks, block tables, prefix sharing with copy-on-write |
 | L4 | The cache's size from a memory budget: admission and preemption decided ahead |
 | L5 | A C interface and `lm_*` built-ins in Nova; RAG with NovaDB |
