@@ -292,7 +292,7 @@ fn rmsnorm(x: &[f32], weight: &TensorRef, eps: f32, out: &mut [f32]) {
 }
 
 /// The cosines and sines of RoPE's angles at pos: pos * theta^(-2i/head_dim) for i < head_dim/2
-fn rope_angles(pos: usize, head_dim: usize, theta: f32) -> (Vec<f32>, Vec<f32>) {
+pub(crate) fn rope_angles(pos: usize, head_dim: usize, theta: f32) -> (Vec<f32>, Vec<f32>) {
     let half = head_dim / 2;
     (0..half)
         .map(|i| {

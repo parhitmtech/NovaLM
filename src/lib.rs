@@ -17,9 +17,13 @@
 //! L6, rollouts for training: [`rollout`], a group of samples per prompt sharing its blocks, their log-probabilities
 //! as the trainer computes them, and a prefix cache across training steps tied to the weights' version.
 //!
+//! L7, the forward pass on a GPU: [`gpu`], NovaComp's Nova kernels (compiled by Triton) launched through the CUDA
+//! driver, which is opened at run time, so NovaLM builds and runs without CUDA (Linux).
+//!
 //! No dependencies: NovaLM is compiled into Nova's runtime, as NovaDB is, so using it downloads nothing.
 
 pub mod ffi;
+pub mod gpu;
 pub mod json;
 pub mod kv;
 mod map;

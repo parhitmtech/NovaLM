@@ -11,6 +11,8 @@
 //!   novalm rollout-bench smollm2-135m.nvw                            RL rollouts and scoring: shared prompts, a prefix cache
 //!   novalm dump smollm2-135m.nvw DIR                                every tensor as DIR/<name>.npy (f32), and config.json
 //!   novalm logits smollm2-135m.nvw 5 17 9                            the logits after each token, one line each
+//!   novalm gpu-check smollm2-135m.nvw KERNELS [--tokens N]         the forward pass on a GPU (Nova's kernels, compiled
+//!                                                                    by Triton into KERNELS) against the CPU's, and how fast
 //!   novalm tiny tiny.nvw [seed]                                      a tiny random model, for tests
 //!
 //! fetch uses curl (NovaLM has no dependencies, so no TLS of its own); a gated model needs HF_TOKEN set.
@@ -46,11 +48,13 @@ fn main() {
         ["tiny", out] => novalm::tiny::write(Path::new(out), 1).map_err(Into::into),
         ["tiny", out, seed] => seed.parse().map_err(Into::into).and_then(|s| novalm::tiny::write(Path::new(out), s).map_err(Into::into)),
         ["dump", file, dir] => dump(Path::new(file), Path::new(dir)),
+        ["gpu-check", file, kernels] => gpu_check(Path::new(file), Path::new(kernels), 64),
+        ["gpu-check", file, kernels, "--tokens", n] => n.parse().map_err(Into::into).and_then(|n| gpu_check(Path::new(file), Path::new(kernels), n)),
         ["logits", file, tokens @ ..] if !tokens.is_empty() => logits(Path::new(file), tokens),
         ["generate", file, prompt] => generate(Path::new(file), prompt, 64),
         ["generate", file, prompt, "--tokens", n] => n.parse().map_err(Into::into).and_then(|n| generate(Path::new(file), prompt, n)),
         _ => Err(
-            "usage: novalm fetch REPO DIR | convert DIR OUT.nvw [--f32] | info FILE.nvw | verify FILE.nvw [DIR] | generate FILE.nvw PROMPT [--tokens N] | kv-bench FILE.nvw | plan FILE.nvw BUDGET | serve-bench FILE.nvw BUDGET | rollout-bench FILE.nvw | dump FILE.nvw DIR | logits FILE.nvw TOKEN... | tiny OUT.nvw [SEED]".into(),
+            "usage: novalm fetch REPO DIR | convert DIR OUT.nvw [--f32] | info FILE.nvw | verify FILE.nvw [DIR] | generate FILE.nvw PROMPT [--tokens N] | kv-bench FILE.nvw | plan FILE.nvw BUDGET | serve-bench FILE.nvw BUDGET | rollout-bench FILE.nvw | dump FILE.nvw DIR | gpu-check FILE.nvw KERNELS [--tokens N] | logits FILE.nvw TOKEN... | tiny OUT.nvw [SEED]".into(),
         ),
     };
     if let Err(e) = result {
@@ -440,6 +444,70 @@ fn dump(file: &Path, dir: &Path) -> Result<()> {
     }
     println!("{n} tensors and config.json in {}", dir.display());
     Ok(())
+}
+
+// The GPU's forward pass against the CPU's: a prompt, then n tokens generated greedily on each, every step's logits
+// compared (the largest difference relative to the largest logit) and the tokens; and each one's tokens per second
+#[cfg(target_os = "linux")]
+fn gpu_check(file: &Path, kernels: &Path, n: usize) -> Result<()> {
+    let model = Model::new(WeightsFile::open(file)?)?;
+    let tokenizer = Tokenizer::from_json(model.weights().tokenizer()?)?;
+    let prompt = tokenizer.encode("The lighthouse keeper climbed the stairs every evening, and");
+    let t0 = Instant::now();
+    let mut gpu = novalm::gpu::GpuModel::new(&model, kernels, prompt.len() + n)?;
+    println!(
+        "{}: weights on the GPU in {:.2} s",
+        file.display(),
+        t0.elapsed().as_secs_f64()
+    );
+
+    let mut cpu_cache = KvCache::new(&model.config, prompt.len() + n);
+    let (mut worst, mut same, mut steps) = (0.0f32, 0, 0);
+    let (mut cpu_secs, mut gpu_secs) = (0.0, 0.0);
+    let mut cpu_tokens = Vec::new();
+    let mut token = prompt[0];
+    for i in 0..prompt.len() + n - 1 {
+        let t = Instant::now();
+        let c = model.forward(token, &mut cpu_cache)?;
+        cpu_secs += t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        let g = gpu.forward(token)?;
+        gpu.gpu.synchronize()?;
+        gpu_secs += t.elapsed().as_secs_f64();
+        let top = c.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        let diff = c.iter().zip(&g).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        worst = worst.max(diff / top);
+        steps += 1;
+        same += usize::from(argmax(&c) == argmax(&g));
+        // Both continue from the CPU's choice, so one differing argmax does not change every later step
+        token = if i + 1 < prompt.len() {
+            prompt[i + 1]
+        } else {
+            argmax(&c) as u32
+        };
+        if i + 1 >= prompt.len() {
+            cpu_tokens.push(token);
+        }
+    }
+    println!(
+        "{steps} steps: logits within {worst:.2e} of the CPU's (relative), the same next token at {same} of {steps}"
+    );
+    println!("generated: {:?}", tokenizer.decode(&cpu_tokens, false));
+    println!(
+        "CPU {:.1} tokens/s; GPU {:.1} tokens/s ({} kernel launches a token)",
+        steps as f64 / cpu_secs,
+        steps as f64 / gpu_secs,
+        gpu.gpu.launches / steps
+    );
+    if same != steps || worst > 1e-3 {
+        return Err("the GPU's forward pass differs from the CPU's".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn gpu_check(_: &Path, _: &Path, _: usize) -> Result<()> {
+    Err("the GPU forward pass is for Linux, where NVIDIA's driver is libcuda.so.1".into())
 }
 
 // The logits after each of the tokens, fed in order on a contiguous cache: the reference for another forward pass
