@@ -9,6 +9,8 @@
 //!   novalm plan smollm2-135m.nvw 512MiB                              what a memory budget holds: blocks, tokens, sequences
 //!   novalm serve-bench smollm2-135m.nvw 300MiB                       serving within a budget: reserving, or preempting
 //!   novalm rollout-bench smollm2-135m.nvw                            RL rollouts and scoring: shared prompts, a prefix cache
+//!   novalm dump smollm2-135m.nvw DIR                                every tensor as DIR/<name>.npy (f32), and config.json
+//!   novalm logits smollm2-135m.nvw 5 17 9                            the logits after each token, one line each
 //!   novalm tiny tiny.nvw [seed]                                      a tiny random model, for tests
 //!
 //! fetch uses curl (NovaLM has no dependencies, so no TLS of its own); a gated model needs HF_TOKEN set.
@@ -43,10 +45,12 @@ fn main() {
         ["rollout-bench", file] => rollout_bench(Path::new(file)),
         ["tiny", out] => novalm::tiny::write(Path::new(out), 1).map_err(Into::into),
         ["tiny", out, seed] => seed.parse().map_err(Into::into).and_then(|s| novalm::tiny::write(Path::new(out), s).map_err(Into::into)),
+        ["dump", file, dir] => dump(Path::new(file), Path::new(dir)),
+        ["logits", file, tokens @ ..] if !tokens.is_empty() => logits(Path::new(file), tokens),
         ["generate", file, prompt] => generate(Path::new(file), prompt, 64),
         ["generate", file, prompt, "--tokens", n] => n.parse().map_err(Into::into).and_then(|n| generate(Path::new(file), prompt, n)),
         _ => Err(
-            "usage: novalm fetch REPO DIR | convert DIR OUT.nvw [--f32] | info FILE.nvw | verify FILE.nvw [DIR] | generate FILE.nvw PROMPT [--tokens N] | kv-bench FILE.nvw | plan FILE.nvw BUDGET | serve-bench FILE.nvw BUDGET | rollout-bench FILE.nvw | tiny OUT.nvw [SEED]".into(),
+            "usage: novalm fetch REPO DIR | convert DIR OUT.nvw [--f32] | info FILE.nvw | verify FILE.nvw [DIR] | generate FILE.nvw PROMPT [--tokens N] | kv-bench FILE.nvw | plan FILE.nvw BUDGET | serve-bench FILE.nvw BUDGET | rollout-bench FILE.nvw | dump FILE.nvw DIR | logits FILE.nvw TOKEN... | tiny OUT.nvw [SEED]".into(),
         ),
     };
     if let Err(e) = result {
@@ -398,6 +402,58 @@ fn rollout_bench(file: &Path) -> Result<()> {
         pcache.misses, pcache.partial, pcache.hits, rcache.misses, rcache.partial, rcache.hits
     );
     println!("   the sampler's log-probabilities equal both scorers' exactly");
+    Ok(())
+}
+
+// Every tensor of a weights file as a NumPy .npy file of f32 (bf16 widened as inference reads it), and the
+// config.json: for checking another implementation of the forward pass against this one (NovaComp's GPU kernels,
+// run on the CPU by compiler/kernels/nova/llama_check.py)
+fn dump(file: &Path, dir: &Path) -> Result<()> {
+    let w = WeightsFile::open(file)?;
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join("config.json"), w.config()?)?;
+    let mut n = 0;
+    for e in w.entries() {
+        if e.dtype == Dtype::U8 {
+            continue; // the configuration and the tokenizer
+        }
+        let t = w.tensor(&e.name).unwrap();
+        let shape: Vec<String> = e.shape.iter().map(|d| d.to_string()).collect();
+        let shape = if shape.len() == 1 {
+            format!("({},)", shape[0])
+        } else {
+            format!("({})", shape.join(", "))
+        };
+        let mut header = format!("{{'descr': '<f4', 'fortran_order': False, 'shape': {shape}, }}");
+        while (10 + header.len() + 1) % 64 != 0 {
+            header.push(' ');
+        }
+        header.push('\n');
+        let mut bytes = b"\x93NUMPY\x01\x00".to_vec();
+        bytes.extend_from_slice(&(header.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(header.as_bytes());
+        for i in 0..t.len() {
+            bytes.extend_from_slice(&t.get(i).to_le_bytes());
+        }
+        std::fs::write(dir.join(format!("{}.npy", e.name)), bytes)?;
+        n += 1;
+    }
+    println!("{n} tensors and config.json in {}", dir.display());
+    Ok(())
+}
+
+// The logits after each of the tokens, fed in order on a contiguous cache: the reference for another forward pass
+fn logits(file: &Path, tokens: &[&str]) -> Result<()> {
+    let model = Model::new(WeightsFile::open(file)?)?;
+    let tokens: Vec<u32> = tokens
+        .iter()
+        .map(|t| t.parse())
+        .collect::<std::result::Result<_, _>>()?;
+    let mut cache = KvCache::new(&model.config, tokens.len());
+    for l in model.prefill(&tokens, &mut cache)? {
+        let line: Vec<String> = l.iter().map(|x| format!("{x:.9e}")).collect();
+        println!("{}", line.join(" "));
+    }
     Ok(())
 }
 
