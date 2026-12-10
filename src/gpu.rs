@@ -392,10 +392,12 @@ impl Gpu {
 }
 
 /// The kernels the forward pass launches, as compiled from NovaComp's examples/kernels/llama.nova
-pub const KERNELS: [&str; 11] = [
+pub const KERNELS: [&str; 13] = [
     "embed",
     "norm_matvec",
-    "norm_matvec_head",
+    "rmsnorm",
+    "matvec",
+    "matvec_head",
     "matvec_add",
     "swiglu_matvec_add",
     "rope",
@@ -422,10 +424,11 @@ fn at(b: &Buffer, bytes: usize) -> Arg {
 }
 
 /// A model on the GPU: its weights, its KV cache for one sequence, and the buffers of a step. Fused as llama.nova's
-/// kernels are, a layer is 7 launches: RMSNorm with the q/k/v projection (their weights joined into one matrix when
+/// kernels are, a layer is 8 launches: RMSNorm with the q/k/v projection (their weights joined into one matrix when
 /// loaded), RoPE on q's and k's heads together, the key and value into the pool, attention, the output projection
-/// added into the residual, RMSNorm with gate/up (joined too), and SwiGLU's product into the down projection, added
-/// into the residual. RoPE's angles and the lengths are tables on the device, indexed by position (a pointer offset),
+/// added into the residual, RMSNorm once, gate/up (joined too), and SwiGLU's product into the down projection, added
+/// into the residual. Gate/up and the output layer read x normalized once: with one row (or 8) a program, every
+/// program recomputing the norm cost more than the extra launch. RoPE's angles and the lengths are tables on the device, indexed by position (a pointer offset),
 /// and the token stays on the device: argmax writes it and embed reads it, so a generated token costs the host four
 /// bytes.
 pub struct GpuModel {
@@ -498,6 +501,7 @@ impl GpuModel {
         let mut scratch = std::collections::HashMap::new();
         for (name, n) in [
             ("x", c.hidden),
+            ("xn", c.hidden), // x normalized, the input of gate/up and the output layer
             ("qkv", (c.heads + 2 * c.kv_heads) * c.head_dim),
             ("att", c.heads * c.head_dim),
             ("gu", 2 * c.intermediate),
@@ -652,13 +656,19 @@ impl GpuModel {
             let args = [
                 self.s("x"),
                 self.w(&p("post_attention_layernorm.weight"))?,
-                self.w(&p("gate_up"))?,
-                self.s("gu"),
-                i(gu_rows),
+                self.s("xn"),
                 i(c.hidden),
                 eps,
             ];
-            self.gpu.launch("norm_matvec", (cdiv(gu_rows, ROWS), 1, 1), &args)?;
+            self.gpu.launch("rmsnorm", (1, 1, 1), &args)?;
+            let args = [
+                self.w(&p("gate_up"))?,
+                self.s("xn"),
+                self.s("gu"),
+                i(gu_rows),
+                i(c.hidden),
+            ];
+            self.gpu.launch("matvec", (cdiv(gu_rows, ROWS), 1, 1), &args)?;
             let args = [
                 self.w(&p("mlp.down_proj.weight"))?,
                 self.s("gu"),
@@ -677,14 +687,14 @@ impl GpuModel {
         let args = [
             self.s("x"),
             self.w("model.norm.weight")?,
-            self.w(head)?,
-            self.s("logits"),
-            i(c.vocab),
+            self.s("xn"),
             i(c.hidden),
             eps,
         ];
+        self.gpu.launch("rmsnorm", (1, 1, 1), &args)?;
+        let args = [self.w(head)?, self.s("xn"), self.s("logits"), i(c.vocab), i(c.hidden)];
         self.gpu
-            .launch("norm_matvec_head", (cdiv(c.vocab, HEAD_ROWS), 1, 1), &args)?;
+            .launch("matvec_head", (cdiv(c.vocab, HEAD_ROWS), 1, 1), &args)?;
         // The next token in two stages: each block of 1024 logits in parallel, then the blocks
         let blocks = c.vocab.div_ceil(1024);
         let args = [self.s("logits"), self.s("best"), self.s("at"), i(c.vocab)];
