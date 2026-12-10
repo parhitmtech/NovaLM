@@ -8,6 +8,7 @@
 //!   novalm kv-bench smollm2-135m.nvw                                 the paged KV cache against the contiguous one
 //!   novalm plan smollm2-135m.nvw 512MiB                              what a memory budget holds: blocks, tokens, sequences
 //!   novalm serve-bench smollm2-135m.nvw 300MiB                       serving within a budget: reserving, or preempting
+//!   novalm tiny tiny.nvw [seed]                                      a tiny random model, for tests
 //!
 //! fetch uses curl (NovaLM has no dependencies, so no TLS of its own); a gated model needs HF_TOKEN set.
 
@@ -37,10 +38,12 @@ fn main() {
         ["kv-bench", file] => kv_bench(Path::new(file)),
         ["plan", file, budget] => plan(Path::new(file), budget),
         ["serve-bench", file, budget] => serve_bench(Path::new(file), budget),
+        ["tiny", out] => novalm::tiny::write(Path::new(out), 1).map_err(Into::into),
+        ["tiny", out, seed] => seed.parse().map_err(Into::into).and_then(|s| novalm::tiny::write(Path::new(out), s).map_err(Into::into)),
         ["generate", file, prompt] => generate(Path::new(file), prompt, 64),
         ["generate", file, prompt, "--tokens", n] => n.parse().map_err(Into::into).and_then(|n| generate(Path::new(file), prompt, n)),
         _ => Err(
-            "usage: novalm fetch REPO DIR | convert DIR OUT.nvw [--f32] | info FILE.nvw | verify FILE.nvw [DIR] | generate FILE.nvw PROMPT [--tokens N] | kv-bench FILE.nvw | plan FILE.nvw BUDGET | serve-bench FILE.nvw BUDGET".into(),
+            "usage: novalm fetch REPO DIR | convert DIR OUT.nvw [--f32] | info FILE.nvw | verify FILE.nvw [DIR] | generate FILE.nvw PROMPT [--tokens N] | kv-bench FILE.nvw | plan FILE.nvw BUDGET | serve-bench FILE.nvw BUDGET | tiny OUT.nvw [SEED]".into(),
         ),
     };
     if let Err(e) = result {

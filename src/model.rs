@@ -146,9 +146,9 @@ impl Model {
         self.w(&format!("model.layers.{l}.{s}"))
     }
 
-    /// The logits of the token after `token`, appending its keys and values to cache (Error::CacheFull if it has no
-    /// room)
-    pub fn forward<C: KvStore + ?Sized>(&self, token: u32, cache: &mut C) -> Result<Vec<f32>, Error> {
+    /// The final hidden state after `token` (normalized, before the output layer), appending its keys and values to
+    /// cache
+    pub fn hidden<C: KvStore + ?Sized>(&self, token: u32, cache: &mut C) -> Result<Vec<f32>, Error> {
         let c = &self.config;
         let pos = cache.begin_token()?;
         let (hd, kvd) = (c.head_dim, c.kv_heads * c.head_dim);
@@ -201,10 +201,43 @@ impl Model {
         }
         cache.end_token();
         rmsnorm(&x.clone(), &self.w("model.norm.weight"), c.eps, &mut x);
-        let head = if c.tied { embed } else { self.w("lm_head.weight") };
+        Ok(x)
+    }
+
+    /// The next token's logits from a final hidden state
+    pub fn logits(&self, hidden: &[f32]) -> Vec<f32> {
+        let c = &self.config;
+        let head = if c.tied {
+            self.w("model.embed_tokens.weight")
+        } else {
+            self.w("lm_head.weight")
+        };
         let mut logits = vec![0.0; c.vocab];
-        matvec(&head, &x, &mut logits);
-        Ok(logits)
+        matvec(&head, hidden, &mut logits);
+        logits
+    }
+
+    /// The logits of the token after `token`, appending its keys and values to cache (Error::CacheFull if it has no
+    /// room)
+    pub fn forward<C: KvStore + ?Sized>(&self, token: u32, cache: &mut C) -> Result<Vec<f32>, Error> {
+        Ok(self.logits(&self.hidden(token, cache)?))
+    }
+
+    /// A text's embedding, for retrieval: the mean of its tokens' final hidden states, scaled to length 1. A decoder's
+    /// hidden states are not trained as embeddings, so this is a simple one; texts on one subject still land nearer
+    /// each other than texts on others, which is what a small collection needs.
+    pub fn embed(&self, tokens: &[u32]) -> Result<Vec<f32>, Error> {
+        let mut cache = KvCache::new(&self.config, tokens.len());
+        let mut sum = vec![0.0f32; self.config.hidden];
+        for &t in tokens {
+            let h = self.hidden(t, &mut cache)?;
+            sum.iter_mut().zip(&h).for_each(|(s, v)| *s += v);
+        }
+        let norm = dot(&sum, &sum).sqrt();
+        if norm > 0.0 {
+            sum.iter_mut().for_each(|s| *s /= norm);
+        }
+        Ok(sum)
     }
 
     /// The logits after each of tokens, fed in order after what the cache holds

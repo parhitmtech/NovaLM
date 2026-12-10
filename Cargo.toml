@@ -1,12 +1,16 @@
 [package]
 name = "novalm"
-version = "0.1.0"
+version = "0.5.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Language-model weights, inference and a paged KV cache for Nova, with no dependencies"
 repository = "https://github.com/parhitmtech/NovaLM"
 
 # No dependencies, on purpose: NovaLM is compiled into Nova's runtime, so nothing is downloaded to use it
+
+[lib]
+# rlib for Rust; staticlib (libnovalm.a, novalm.lib) for Nova's runtime, through the C interface in include/novalm.h
+crate-type = ["rlib", "staticlib"]
 
 [[bin]]
 name = "novalm"

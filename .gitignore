@@ -2,3 +2,5 @@
 *.nvw
 *.tmp
 /models
+/smoke
+/smokepp

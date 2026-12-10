@@ -22,6 +22,26 @@ jobs:
         run: cargo clippy --release --all-targets -- -D warnings
       - name: Test
         run: cargo test --release
+      - name: C interface (gcc and g++)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --lib
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude tests/c/smoke.c target/release/libnovalm.a -lpthread -ldl -lm -o smoke
+          ./smoke
+          g++ -std=c++17 -Wall -Wextra -Werror -Iinclude -x c++ tests/c/smoke.c -x none target/release/libnovalm.a -lpthread -ldl -lm -o smokepp
+          ./smokepp
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+      - name: C interface (MSVC)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $out = cargo rustc --release --lib -- --print native-static-libs 2>&1 | Out-String
+          $libs = ([regex]::Match($out, 'native-static-libs: (.*)')).Groups[1].Value.Trim().Split(' ')
+          cl /nologo /std:c11 /W4 /WX /Iinclude tests\c\smoke.c target\release\novalm.lib @libs /Fe:smoke.exe
+          if ($LASTEXITCODE) { exit 1 }
+          .\smoke.exe
+          if ($LASTEXITCODE) { exit 1 }
 
   # The model itself: SmolLM2-135M fetched from the Hugging Face Hub (cached between runs), converted, and compared
   # with transformers' numbers (tests/fixtures/smollm2-135m.json): token ids, logits, greedy tokens

@@ -14,12 +14,14 @@
 //!
 //! No dependencies: NovaLM is compiled into Nova's runtime, as NovaDB is, so using it downloads nothing.
 
+pub mod ffi;
 pub mod json;
 pub mod kv;
 mod map;
 pub mod model;
 pub mod safetensors;
 pub mod serve;
+pub mod tiny;
 pub mod tokenizer;
 pub mod weights;
 
