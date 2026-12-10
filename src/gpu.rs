@@ -392,7 +392,7 @@ impl Gpu {
 }
 
 /// The kernels the forward pass launches, as compiled from NovaComp's examples/kernels/llama.nova
-pub const KERNELS: [&str; 9] = [
+pub const KERNELS: [&str; 10] = [
     "embed",
     "norm_matvec",
     "matvec_add",
@@ -400,7 +400,8 @@ pub const KERNELS: [&str; 9] = [
     "rope",
     "kv_store",
     "attend",
-    "argmax",
+    "argmax_blocks",
+    "argmax_final",
     "advance",
 ];
 
@@ -498,6 +499,8 @@ impl GpuModel {
             ("att", c.heads * c.head_dim),
             ("gu", 2 * c.intermediate),
             ("logits", c.vocab),
+            ("best", c.vocab.div_ceil(1024)), // each block of logits' largest value
+            ("at", c.vocab.div_ceil(1024)),   // and its first index
             ("token", 1),
         ] {
             scratch.insert(name, gpu.alloc(n * 4)?);
@@ -678,8 +681,12 @@ impl GpuModel {
             eps,
         ];
         self.gpu.launch("norm_matvec", (cdiv(c.vocab, ROWS), 1, 1), &args)?;
-        self.gpu
-            .launch("argmax", (1, 1, 1), &[self.s("logits"), self.s("token"), i(c.vocab)])?;
+        // The next token in two stages: each block of 1024 logits in parallel, then the blocks
+        let blocks = c.vocab.div_ceil(1024);
+        let args = [self.s("logits"), self.s("best"), self.s("at"), i(c.vocab)];
+        self.gpu.launch("argmax_blocks", (blocks as u32, 1, 1), &args)?;
+        let args = [self.s("best"), self.s("at"), self.s("token"), i(blocks)];
+        self.gpu.launch("argmax_final", (1, 1, 1), &args)?;
         self.gpu.launch("advance", (1, 1, 1), &[state])?;
         Ok(())
     }
