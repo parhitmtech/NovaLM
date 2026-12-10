@@ -392,9 +392,10 @@ impl Gpu {
 }
 
 /// The kernels the forward pass launches, as compiled from NovaComp's examples/kernels/llama.nova
-pub const KERNELS: [&str; 10] = [
+pub const KERNELS: [&str; 11] = [
     "embed",
     "norm_matvec",
+    "norm_matvec_head",
     "matvec_add",
     "swiglu_matvec_add",
     "rope",
@@ -409,8 +410,10 @@ fn cdiv(a: usize, b: usize) -> u32 {
     a.div_ceil(b) as u32
 }
 
-/// Rows of a projection a program takes (llama.nova's matvec kernels, whose columns go 1024 at a time)
-const ROWS: usize = 4;
+/// Rows of a layer projection a program takes (llama.nova's matvec kernels, whose columns go 1024 at a time), and of
+/// the output layer: the shapes a sweep on an A100 found fastest (NovaComp's run_sweep.py)
+const ROWS: usize = 1;
+const HEAD_ROWS: usize = 8;
 
 /// The device pointer `bytes` into a buffer: a view, as the kernels take q, k and v inside one buffer
 fn at(b: &Buffer, bytes: usize) -> Arg {
@@ -680,7 +683,8 @@ impl GpuModel {
             i(c.hidden),
             eps,
         ];
-        self.gpu.launch("norm_matvec", (cdiv(c.vocab, ROWS), 1, 1), &args)?;
+        self.gpu
+            .launch("norm_matvec_head", (cdiv(c.vocab, HEAD_ROWS), 1, 1), &args)?;
         // The next token in two stages: each block of 1024 logits in parallel, then the blocks
         let blocks = c.vocab.div_ceil(1024);
         let args = [self.s("logits"), self.s("best"), self.s("at"), i(c.vocab)];
