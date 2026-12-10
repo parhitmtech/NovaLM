@@ -141,11 +141,35 @@ that runs a step's sequences together (a GPU) time follows steps. Reserving leav
 peak and never wastes work. Which is better is a property of the hardware and the workload, decidable ahead from the
 same numbers.
 
-## Next
+## L5: in Nova
 
-| | |
-| --- | --- |
-| L5 | A C interface and `lm_*` built-ins in Nova; RAG with NovaDB |
+**A C interface**, `include/novalm.h`, and a static library: `nvlm_open`, `nvlm_tokenize`, `nvlm_decode`,
+`nvlm_generate` (greedy), `nvlm_embed` (the mean of the final hidden states, unit length), the model's sizes and
+`nvlm_budget_tokens` (the tokens of keys and values a budget holds beside the weights). NovaDB's conventions: `NULL`
+or -1 on failure with the reason in a per-thread `nvlm_last_error()`, `NULL` arguments are failures, panics are caught
+at the boundary. CI builds `tests/c/smoke.c` as C and C++ with gcc, g++ and MSVC and runs it.
+
+**A tiny model** (`src/tiny.rs`, `novalm tiny`): 2 layers, hidden size 32, random weights from a seed, a byte-level
+tokenizer. A few hundred KiB, for tests that need a whole model but not a good one, as NovaComp's do.
+
+**In the Nova language**, through NovaComp's `compiler/third_party/NovaLM` submodule, built with NovaDB into one static
+library: `lm_open`, `lm_generate`, `lm_embed`, `lm_tokens`, `lm_budget_tokens` and `lm_free`. Retrieval-augmented
+generation (NovaComp's `examples/rag.nova`): passages embedded with SmolLM2-135M and stored in NovaDB, the nearest
+retrieved for a question, and the model answering with it in front:
+
+```
+retrieved: The Eiffel Tower is in Paris. It was finished in 1889 and is 330 metres tall.
+answer: 330 metres.
+a 1 GiB budget holds 17456 tokens of keys and values
+```
+
+`lm_embed` is a decoder's mean hidden state, a simple embedding: it tells a few passages on different subjects apart,
+and is not a trained retrieval model.
+
+## Later
+
+int8 and int4 weights (grouped), an int8 KV cache, kernels on GPU (SOL), longer contexts (sliding windows), and the
+budget checked at compile time inside Nova's `@memory`.
 
 ## License
 
