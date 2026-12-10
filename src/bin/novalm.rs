@@ -463,7 +463,7 @@ fn gpu_check(file: &Path, kernels: &Path, n: usize) -> Result<()> {
 
     let mut cpu_cache = KvCache::new(&model.config, prompt.len() + n);
     let (mut worst, mut same, mut steps) = (0.0f32, 0, 0);
-    let (mut cpu_secs, mut gpu_secs) = (0.0, 0.0f64);
+    let mut cpu_secs = 0.0;
     let mut cpu_tokens = Vec::new();
     let mut token = prompt[0];
     for i in 0..prompt.len() + n - 1 {
@@ -492,35 +492,50 @@ fn gpu_check(file: &Path, kernels: &Path, n: usize) -> Result<()> {
     );
     println!("generated: {:?}", tokenizer.decode(&cpu_tokens, false));
 
-    // Then generation as it runs: the prompt fed, then each token chosen on the device and only it read back
-    gpu.reset();
-    let launches = gpu.gpu.launches;
-    let t = Instant::now();
-    for &p in &prompt {
-        gpu.step(Some(p))?;
-    }
-    let mut gpu_tokens = vec![gpu.next()?];
-    while gpu_tokens.len() < n {
-        gpu.step(None)?;
-        gpu_tokens.push(gpu.next()?);
-    }
-    gpu_secs += t.elapsed().as_secs_f64();
+    // Then generation as it runs: the prompt fed, then each token chosen on the device and only it read back; with
+    // every launch made each step, then with a step captured once as a CUDA graph and replayed
     let gpu_steps = prompt.len() + n - 1;
-    println!(
-        "generated on the GPU alone, each token read back as it is chosen: {}",
-        if gpu_tokens == cpu_tokens {
+    let generate = |gpu: &mut novalm::gpu::GpuModel| -> Result<(Vec<u32>, f64, usize)> {
+        gpu.reset()?;
+        let launches = gpu.gpu.launches;
+        let t = Instant::now();
+        for &p in &prompt {
+            gpu.step(Some(p))?;
+        }
+        let mut tokens = vec![gpu.next()?];
+        while tokens.len() < n {
+            gpu.step(None)?;
+            tokens.push(gpu.next()?);
+        }
+        Ok((
+            tokens,
+            gpu_steps as f64 / t.elapsed().as_secs_f64(),
+            (gpu.gpu.launches - launches) / gpu_steps,
+        ))
+    };
+    let (plain, plain_rate, plain_launches) = generate(&mut gpu)?;
+    gpu.capture()?;
+    let (graphed, graph_rate, graph_launches) = generate(&mut gpu)?;
+    let verdict = |t: &Vec<u32>| {
+        if *t == cpu_tokens {
             "the CPU's tokens"
         } else {
             "DIFFERENT tokens"
         }
+    };
+    println!(
+        "generated on the GPU alone, each token read back as it is chosen: {} (launches), {} (CUDA graph)",
+        verdict(&plain),
+        verdict(&graphed)
     );
     println!(
-        "CPU {:.1} tokens/s; GPU {:.1} tokens/s ({} kernel launches a token)",
+        "CPU {:.1} tokens/s; GPU {:.1} tokens/s ({plain_launches} launches a token), {:.1} tokens/s with a CUDA graph \
+         ({graph_launches} launch a token)",
         steps as f64 / cpu_secs,
-        gpu_steps as f64 / gpu_secs,
-        (gpu.gpu.launches - launches) / gpu_steps
+        plain_rate,
+        graph_rate
     );
-    if same != steps || worst > 1e-3 || gpu_tokens != cpu_tokens {
+    if same != steps || worst > 1e-3 || plain != cpu_tokens || graphed != cpu_tokens {
         return Err("the GPU's forward pass differs from the CPU's".into());
     }
     Ok(())

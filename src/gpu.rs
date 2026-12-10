@@ -73,6 +73,12 @@ struct Driver {
     ) -> CuResult,
     synchronize: unsafe extern "C" fn() -> CuResult,
     error_string: unsafe extern "C" fn(CuResult, *mut *const c_char) -> CuResult,
+    stream_create: unsafe extern "C" fn(*mut *mut c_void, c_uint) -> CuResult,
+    stream_synchronize: unsafe extern "C" fn(*mut c_void) -> CuResult,
+    begin_capture: unsafe extern "C" fn(*mut c_void, c_int) -> CuResult,
+    end_capture: unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> CuResult,
+    graph_instantiate: unsafe extern "C" fn(*mut *mut c_void, *mut c_void, u64) -> CuResult,
+    graph_launch: unsafe extern "C" fn(*mut c_void, *mut c_void) -> CuResult,
 }
 
 impl Driver {
@@ -123,6 +129,12 @@ impl Driver {
             launch: sym(handle, "cuLaunchKernel")?,
             synchronize: sym(handle, "cuCtxSynchronize")?,
             error_string: sym(handle, "cuGetErrorString")?,
+            stream_create: sym(handle, "cuStreamCreate")?,
+            stream_synchronize: sym(handle, "cuStreamSynchronize")?,
+            begin_capture: sym(handle, "cuStreamBeginCapture_v2")?,
+            end_capture: sym(handle, "cuStreamEndCapture")?,
+            graph_instantiate: sym(handle, "cuGraphInstantiateWithFlags")?,
+            graph_launch: sym(handle, "cuGraphLaunch")?,
         })
     }
 
@@ -163,11 +175,17 @@ struct Kernel {
     shared: u32,
 }
 
-/// The GPU: a context on device 0, the kernels, and what has been allocated
+/// The GPU: a context on device 0, a stream every launch goes to, and the kernels
 pub struct Gpu {
     driver: Driver,
     kernels: std::collections::HashMap<String, Kernel>,
+    stream: *mut c_void,
     pub launches: usize,
+}
+
+/// A CUDA graph, instantiated: a sequence of launches recorded once and replayed as one
+pub struct Graph {
+    exec: *mut c_void,
 }
 
 impl Gpu {
@@ -186,9 +204,13 @@ impl Gpu {
             )?;
             driver.check((driver.ctx_set_current)(ctx), "cuCtxSetCurrent")?;
         }
+        let mut stream = std::ptr::null_mut();
+        // SAFETY: a valid out-pointer; flags 0, a blocking stream, so the copies on the default stream wait for it
+        unsafe { driver.check((driver.stream_create)(&mut stream, 0), "cuStreamCreate")? };
         let mut gpu = Gpu {
             driver,
             kernels: Default::default(),
+            stream,
             launches: 0,
         };
         for name in names {
@@ -312,7 +334,7 @@ impl Gpu {
                     1,
                     1,
                     k.shared,
-                    std::ptr::null_mut(),
+                    self.stream,
                     params.as_mut_ptr(),
                     std::ptr::null_mut(),
                 ),
@@ -327,10 +349,50 @@ impl Gpu {
         // SAFETY: no arguments
         unsafe { self.driver.check((self.driver.synchronize)(), "cuCtxSynchronize") }
     }
+
+    /// From here to [`Gpu::end_capture`], launches are recorded into a graph instead of run
+    pub fn begin_capture(&mut self) -> Result<(), Error> {
+        let d = &self.driver;
+        // SAFETY: the stream is this GPU's; mode 2, CU_STREAM_CAPTURE_MODE_RELAXED
+        unsafe { d.check((d.begin_capture)(self.stream, 2), "cuStreamBeginCapture") }
+    }
+
+    /// The launches since [`Gpu::begin_capture`], as a graph: replayed by [`Gpu::replay`], the same kernels with the
+    /// same arguments, as one launch
+    pub fn end_capture(&mut self) -> Result<Graph, Error> {
+        let d = &self.driver;
+        let mut graph = std::ptr::null_mut();
+        // SAFETY: ends the capture begun on this stream; a valid out-pointer
+        unsafe { d.check((d.end_capture)(self.stream, &mut graph), "cuStreamEndCapture")? };
+        let mut exec = std::ptr::null_mut();
+        // SAFETY: a graph just captured; valid out-pointer; no flags
+        unsafe { d.check((d.graph_instantiate)(&mut exec, graph, 0), "cuGraphInstantiate")? };
+        Ok(Graph { exec })
+    }
+
+    /// A captured graph, run once on the stream
+    pub fn replay(&mut self, g: &Graph) -> Result<(), Error> {
+        // SAFETY: an instantiated graph of this context, launched on its stream
+        unsafe {
+            self.driver
+                .check((self.driver.graph_launch)(g.exec, self.stream), "cuGraphLaunch")?
+        };
+        self.launches += 1;
+        Ok(())
+    }
+
+    /// Wait for everything launched on the stream
+    pub fn wait(&self) -> Result<(), Error> {
+        // SAFETY: the stream is this GPU's
+        unsafe {
+            self.driver
+                .check((self.driver.stream_synchronize)(self.stream), "cuStreamSynchronize")
+        }
+    }
 }
 
 /// The kernels the forward pass launches, as compiled from NovaComp's examples/kernels/llama.nova
-pub const KERNELS: [&str; 8] = [
+pub const KERNELS: [&str; 9] = [
     "embed",
     "norm_matvec",
     "matvec_add",
@@ -339,6 +401,7 @@ pub const KERNELS: [&str; 8] = [
     "kv_store",
     "attend",
     "argmax",
+    "advance",
 ];
 
 fn cdiv(a: usize, b: usize) -> u32 {
@@ -368,13 +431,14 @@ pub struct GpuModel {
     keys: Buffer,
     values: Buffer,
     table: Buffer,
-    lens: Buffer, // p + 1 at p: the length after position p
-    cos: Buffer,  // [capacity, head_dim / 2]
+    state: Buffer, // the position and the length after it, as floats, on the device: rope, kv_store and attend read it
+    cos: Buffer,   // [capacity, head_dim / 2]
     sin: Buffer,
     capacity: usize, // positions the cache holds
     max_blocks: usize,
     scratch: std::collections::HashMap<&'static str, Buffer>,
-    pos: usize,
+    pos: usize,           // the host's count of the steps taken, for the cache's capacity
+    graph: Option<Graph>, // a step's launches, recorded once (GpuModel::capture)
 }
 
 impl GpuModel {
@@ -421,7 +485,6 @@ impl GpuModel {
         let max_blocks = capacity.div_ceil(16);
         let pool = max_blocks * c.layers * 16 * kv_dim * 4;
         let table: Vec<i32> = (0..max_blocks as i32).collect();
-        let lens: Vec<i32> = (1..=capacity as i32).collect();
         let (mut cos, mut sin) = (Vec::new(), Vec::new());
         for pos in 0..capacity {
             let (c2, s2) = crate::model::rope_angles(pos, c.head_dim, c.rope_theta);
@@ -443,7 +506,7 @@ impl GpuModel {
             keys: gpu.alloc(pool)?,
             values: gpu.alloc(pool)?,
             table: gpu.upload(&table)?,
-            lens: gpu.upload(&lens)?,
+            state: gpu.upload(&[0.0f32, 1.0])?,
             cos: gpu.upload(&cos)?,
             sin: gpu.upload(&sin)?,
             gpu,
@@ -453,6 +516,7 @@ impl GpuModel {
             max_blocks,
             scratch,
             pos: 0,
+            graph: None,
         })
     }
 
@@ -467,15 +531,29 @@ impl GpuModel {
         Arg::Ptr(self.scratch[name].ptr)
     }
 
-    /// Back to an empty cache (the weights stay)
-    pub fn reset(&mut self) {
+    /// Back to an empty cache (the weights and a captured graph stay)
+    pub fn reset(&mut self) -> Result<(), Error> {
+        self.gpu.write(&self.state, &[0.0f32, 1.0])?;
         self.pos = 0;
+        Ok(())
+    }
+
+    /// One step's launches recorded once as a CUDA graph; from here, [`GpuModel::step`] replays it as one launch.
+    /// Nothing in a step's arguments changes from token to token (the position and the token are read from the
+    /// device), which is what makes a recording replayable.
+    pub fn capture(&mut self) -> Result<(), Error> {
+        self.gpu.wait()?;
+        self.gpu.begin_capture()?;
+        let launched = self.launch_step();
+        let graph = self.gpu.end_capture();
+        launched?;
+        self.graph = Some(graph?);
+        Ok(())
     }
 
     /// One step: `token` given (a prompt's), or None for the token the last step's argmax left on the device.
     /// Leaves the logits and the next token (their argmax) on the device: [`GpuModel::logits`], [`GpuModel::next`].
     pub fn step(&mut self, token: Option<u32>) -> Result<(), Error> {
-        let c = self.config.clone();
         if self.pos == self.capacity {
             return Err(Error::CacheFull(format!(
                 "the GPU cache holds {} positions",
@@ -483,9 +561,25 @@ impl GpuModel {
             )));
         }
         if let Some(t) = token {
+            self.gpu.wait()?;
             self.gpu.write(&self.scratch["token"], &[t as f32])?;
         }
-        let (pos, hd, kv_dim, half) = (self.pos, c.head_dim, c.kv_heads * c.head_dim, c.head_dim / 2);
+        match self.graph.take() {
+            Some(g) => {
+                let r = self.gpu.replay(&g);
+                self.graph = Some(g);
+                r?
+            }
+            None => self.launch_step()?,
+        }
+        self.pos += 1;
+        Ok(())
+    }
+
+    // Every launch of a step, the same arguments for every token
+    fn launch_step(&mut self) -> Result<(), Error> {
+        let c = self.config.clone();
+        let (hd, kv_dim) = (c.head_dim, c.kv_heads * c.head_dim);
         let (q_rows, gu_rows) = ((c.heads + 2 * c.kv_heads) * hd, 2 * c.intermediate);
         let eps = Arg::F32(c.eps);
         let i = |n: usize| Arg::I32(n as i32);
@@ -502,8 +596,9 @@ impl GpuModel {
             at(qkv, c.heads * hd * 4),
             at(qkv, (c.heads * hd + kv_dim) * 4),
         );
-        let (cos, sin) = (at(&self.cos, pos * half * 4), at(&self.sin, pos * half * 4));
-        let len = at(&self.lens, pos * 4);
+        let (cos, sin, state) = (Arg::Ptr(self.cos.ptr), Arg::Ptr(self.sin.ptr), Arg::Ptr(self.state.ptr));
+        let (table, len) = (Arg::Ptr(self.table.ptr), at(&self.state, 4));
+        let pool = (Arg::Ptr(self.keys.ptr), Arg::Ptr(self.values.ptr));
         for l in 0..c.layers {
             let p = |s: &str| format!("model.layers.{l}.{s}");
             let args = [
@@ -516,29 +611,21 @@ impl GpuModel {
                 eps,
             ];
             self.gpu.launch("norm_matvec", (cdiv(q_rows, ROWS), 1, 1), &args)?;
-            self.gpu
-                .launch("rope", ((c.heads + c.kv_heads) as u32, 1, 1), &[q, cos, sin, i(hd)])?;
-            let pool = (Arg::Ptr(self.keys.ptr), Arg::Ptr(self.values.ptr));
-            let args = [
-                k,
-                v,
-                pool.0,
-                pool.1,
-                i(pos / 16),
-                i(pos % 16),
-                i(l),
-                i(c.layers),
-                i(kv_dim),
-            ];
+            self.gpu.launch(
+                "rope",
+                ((c.heads + c.kv_heads) as u32, 1, 1),
+                &[q, cos, sin, state, i(hd)],
+            )?;
+            let args = [k, v, pool.0, pool.1, table, state, i(l), i(c.layers), i(kv_dim)];
             self.gpu.launch("kv_store", (cdiv(kv_dim, 64), 1, 1), &args)?;
             let args = [
                 q,
                 pool.0,
                 pool.1,
-                Arg::Ptr(self.table.ptr),
+                table,
                 len,
                 self.s("att"),
-                i(pos + 1),
+                i(self.capacity), // the loop's bound: positions past the length are masked
                 i(self.max_blocks),
                 i(l),
                 i(c.layers),
@@ -593,13 +680,14 @@ impl GpuModel {
         self.gpu.launch("norm_matvec", (cdiv(c.vocab, ROWS), 1, 1), &args)?;
         self.gpu
             .launch("argmax", (1, 1, 1), &[self.s("logits"), self.s("token"), i(c.vocab)])?;
-        self.pos += 1;
+        self.gpu.launch("advance", (1, 1, 1), &[state])?;
         Ok(())
     }
 
     /// The last step's logits, copied to the host
     pub fn logits(&self) -> Result<Vec<f32>, Error> {
         let mut logits = vec![0.0f32; self.config.vocab];
+        self.gpu.wait()?;
         self.gpu.read(&self.scratch["logits"], &mut logits)?;
         Ok(logits)
     }
@@ -607,6 +695,7 @@ impl GpuModel {
     /// The token the last step's argmax chose, copied to the host (four bytes)
     pub fn next(&self) -> Result<u32, Error> {
         let mut t = [0.0f32];
+        self.gpu.wait()?;
         self.gpu.read(&self.scratch["token"], &mut t)?;
         Ok(t[0] as u32)
     }
@@ -627,7 +716,7 @@ impl Drop for GpuModel {
             &mut self.keys,
             &mut self.values,
             &mut self.table,
-            &mut self.lens,
+            &mut self.state,
             &mut self.cos,
             &mut self.sin,
         ] {
