@@ -408,8 +408,8 @@ fn cdiv(a: usize, b: usize) -> u32 {
     a.div_ceil(b) as u32
 }
 
-/// Rows of a projection a program takes (llama.nova's matvec kernels)
-const ROWS: usize = 16;
+/// Rows of a projection a program takes (llama.nova's matvec kernels, whose columns go 1024 at a time)
+const ROWS: usize = 4;
 
 /// The device pointer `bytes` into a buffer: a view, as the kernels take q, k and v inside one buffer
 fn at(b: &Buffer, bytes: usize) -> Arg {
