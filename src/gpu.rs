@@ -1,7 +1,7 @@
 //! The forward pass on an NVIDIA GPU (L7): NovaLM's decode step run by GPU kernels written in Nova.
 //!
-//! The kernels are NovaComp's `examples/kernels/llama.nova` (embed, rmsnorm, matvec, rope, kv_store, attend, swiglu,
-//! residual), compiled by Nova to Triton IR and by Triton to cubins (`compile_ttir.py --out DIR` writes each as
+//! The kernels are NovaComp's `examples/kernels/llama.nova` (embed, the projections with
+//! RMSNorm, SwiGLU or the residual folded in, rope_store, attend_split, attend_combine, the argmax), compiled by Nova to Triton IR and by Triton to cubins (`compile_ttir.py --out DIR` writes each as
 //! `NAME.cubin` with `NAME.json`, its launch facts: warps and shared memory). This module loads them through the CUDA
 //! driver API and launches them in the order `model.rs` computes a token. The CPU's forward pass, checked against
 //! Hugging Face's `transformers`, is the reference: `novalm gpu-check` compares the two token by token. (On the CPU,
@@ -392,7 +392,7 @@ impl Gpu {
 }
 
 /// The kernels the forward pass launches, as compiled from NovaComp's examples/kernels/llama.nova
-pub const KERNELS: [&str; 14] = [
+pub const KERNELS: [&str; 13] = [
     "embed",
     "norm_matvec",
     "rmsnorm",
@@ -400,8 +400,7 @@ pub const KERNELS: [&str; 14] = [
     "matvec_head",
     "matvec_add",
     "swiglu_matvec_add",
-    "rope",
-    "kv_store",
+    "rope_store",
     "attend_split",
     "attend_combine",
     "argmax_blocks",
@@ -432,8 +431,8 @@ fn at(b: &Buffer, bytes: usize) -> Arg {
 }
 
 /// A model on the GPU: its weights, its KV cache for one sequence, and the buffers of a step. Fused as llama.nova's
-/// kernels are, a layer is 9 launches: RMSNorm with the q/k/v projection (their weights joined into one matrix when
-/// loaded), RoPE on q's and k's heads together, the key and value into the pool, attention in parts along the sequence and their sum, the output projection
+/// kernels are, a layer is 8 launches: RMSNorm with the q/k/v projection (their weights joined into one matrix when
+/// loaded), RoPE on q's and k's heads together with the key and value written into the pool, attention in parts along the sequence and their sum, the output projection
 /// added into the residual, RMSNorm once, gate/up (joined too), and SwiGLU's product into the down projection, added
 /// into the residual. Gate/up and the output layer read x normalized once: with one row (or 8) a program, every
 /// program recomputing the norm cost more than the extra launch. RoPE's angles and the lengths are tables on the device, indexed by position (a pointer offset),
@@ -446,7 +445,7 @@ pub struct GpuModel {
     keys: Buffer,
     values: Buffer,
     table: Buffer,
-    state: Buffer, // the position and the length after it, as floats, on the device: rope, kv_store and attend read it
+    state: Buffer, // the position and the length after it, as floats, on the device: rope_store and attend_split read it
     cos: Buffer,   // [capacity, head_dim / 2]
     sin: Buffer,
     capacity: usize, // positions the cache holds
@@ -598,7 +597,7 @@ impl GpuModel {
     // Every launch of a step, the same arguments for every token
     fn launch_step(&mut self) -> Result<(), Error> {
         let c = self.config.clone();
-        let (hd, kv_dim) = (c.head_dim, c.kv_heads * c.head_dim);
+        let hd = c.head_dim;
         let (q_rows, gu_rows) = ((c.heads + 2 * c.kv_heads) * hd, 2 * c.intermediate);
         let eps = Arg::F32(c.eps);
         let i = |n: usize| Arg::I32(n as i32);
@@ -609,12 +608,7 @@ impl GpuModel {
             i(c.hidden),
         ];
         self.gpu.launch("embed", (cdiv(c.hidden, 64), 1, 1), &args)?;
-        let qkv = &self.scratch["qkv"];
-        let (q, k, v) = (
-            at(qkv, 0),
-            at(qkv, c.heads * hd * 4),
-            at(qkv, (c.heads * hd + kv_dim) * 4),
-        );
+        let q = self.s("qkv"); // q's heads, then k's and v's: rope_store and attend_split find theirs by head
         let (cos, sin, state) = (Arg::Ptr(self.cos.ptr), Arg::Ptr(self.sin.ptr), Arg::Ptr(self.state.ptr));
         let (table, len) = (Arg::Ptr(self.table.ptr), at(&self.state, 4));
         let pool = (Arg::Ptr(self.keys.ptr), Arg::Ptr(self.values.ptr));
@@ -630,13 +624,22 @@ impl GpuModel {
                 eps,
             ];
             self.gpu.launch("norm_matvec", (cdiv(q_rows, ROWS), 1, 1), &args)?;
-            self.gpu.launch(
-                "rope",
-                ((c.heads + c.kv_heads) as u32, 1, 1),
-                &[q, cos, sin, state, i(hd)],
-            )?;
-            let args = [k, v, pool.0, pool.1, table, state, i(l), i(c.layers), i(kv_dim)];
-            self.gpu.launch("kv_store", (cdiv(kv_dim, 64), 1, 1), &args)?;
+            let args = [
+                q,
+                cos,
+                sin,
+                state,
+                pool.0,
+                pool.1,
+                table,
+                i(c.heads),
+                i(c.kv_heads),
+                i(hd),
+                i(l),
+                i(c.layers),
+            ];
+            self.gpu
+                .launch("rope_store", ((c.heads + c.kv_heads) as u32, 1, 1), &args)?;
             let (chunk, parts) = split_plan(self.capacity);
             let args = [
                 q,
