@@ -463,22 +463,20 @@ fn gpu_check(file: &Path, kernels: &Path, n: usize) -> Result<()> {
 
     let mut cpu_cache = KvCache::new(&model.config, prompt.len() + n);
     let (mut worst, mut same, mut steps) = (0.0f32, 0, 0);
-    let (mut cpu_secs, mut gpu_secs) = (0.0, 0.0);
+    let (mut cpu_secs, mut gpu_secs) = (0.0, 0.0f64);
     let mut cpu_tokens = Vec::new();
     let mut token = prompt[0];
     for i in 0..prompt.len() + n - 1 {
         let t = Instant::now();
         let c = model.forward(token, &mut cpu_cache)?;
         cpu_secs += t.elapsed().as_secs_f64();
-        let t = Instant::now();
         let g = gpu.forward(token)?;
-        gpu.gpu.synchronize()?;
-        gpu_secs += t.elapsed().as_secs_f64();
         let top = c.iter().fold(0.0f32, |m, x| m.max(x.abs()));
         let diff = c.iter().zip(&g).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
         worst = worst.max(diff / top);
         steps += 1;
-        same += usize::from(argmax(&c) == argmax(&g));
+        // The device's own argmax as well as the logits'
+        same += usize::from(argmax(&c) == argmax(&g) && argmax(&c) as u32 == gpu.next()?);
         // Both continue from the CPU's choice, so one differing argmax does not change every later step
         token = if i + 1 < prompt.len() {
             prompt[i + 1]
@@ -493,13 +491,36 @@ fn gpu_check(file: &Path, kernels: &Path, n: usize) -> Result<()> {
         "{steps} steps: logits within {worst:.2e} of the CPU's (relative), the same next token at {same} of {steps}"
     );
     println!("generated: {:?}", tokenizer.decode(&cpu_tokens, false));
+
+    // Then generation as it runs: the prompt fed, then each token chosen on the device and only it read back
+    gpu.reset();
+    let launches = gpu.gpu.launches;
+    let t = Instant::now();
+    for &p in &prompt {
+        gpu.step(Some(p))?;
+    }
+    let mut gpu_tokens = vec![gpu.next()?];
+    while gpu_tokens.len() < n {
+        gpu.step(None)?;
+        gpu_tokens.push(gpu.next()?);
+    }
+    gpu_secs += t.elapsed().as_secs_f64();
+    let gpu_steps = prompt.len() + n - 1;
+    println!(
+        "generated on the GPU alone, each token read back as it is chosen: {}",
+        if gpu_tokens == cpu_tokens {
+            "the CPU's tokens"
+        } else {
+            "DIFFERENT tokens"
+        }
+    );
     println!(
         "CPU {:.1} tokens/s; GPU {:.1} tokens/s ({} kernel launches a token)",
         steps as f64 / cpu_secs,
-        steps as f64 / gpu_secs,
-        gpu.gpu.launches / steps
+        gpu_steps as f64 / gpu_secs,
+        (gpu.gpu.launches - launches) / gpu_steps
     );
-    if same != steps || worst > 1e-3 {
+    if same != steps || worst > 1e-3 || gpu_tokens != cpu_tokens {
         return Err("the GPU's forward pass differs from the CPU's".into());
     }
     Ok(())

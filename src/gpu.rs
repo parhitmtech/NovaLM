@@ -14,8 +14,10 @@
 //!   reads it) when the model is loaded.
 //! - **The KV cache on the device,** in NovaLM's paged layout (`kv.rs`): blocks of 16 positions, a block table. One
 //!   sequence here, its blocks in order; the kernels take a table and lengths, so batching is a grid axis away.
-//! - **One launch per kernel per step**, about 12 a layer, the way the CPU's loop is written. Fusing them is the
-//!   obvious next step once this is measured.
+//! - **Fused launches**, 7 a layer: a projection takes its RMSNorm with it, adds into the residual, or takes
+//!   SwiGLU's product as its input. The first version took 16 a layer and was launch-bound (72.8 tokens/s on an A100
+//!   with SmolLM2-135M, against 57.6 on one CPU thread).
+//! - **The token on the device.** argmax runs there, so a generated token costs the host four bytes, not the logits.
 //!
 //! Linux only, as SOL's GPUs are.
 
@@ -329,14 +331,36 @@ impl Gpu {
 
 /// The kernels the forward pass launches, as compiled from NovaComp's examples/kernels/llama.nova
 pub const KERNELS: [&str; 8] = [
-    "embed", "rmsnorm", "matvec", "rope", "kv_store", "attend", "swiglu", "residual",
+    "embed",
+    "norm_matvec",
+    "matvec_add",
+    "swiglu_matvec_add",
+    "rope",
+    "kv_store",
+    "attend",
+    "argmax",
 ];
 
 fn cdiv(a: usize, b: usize) -> u32 {
     a.div_ceil(b) as u32
 }
 
-/// A model on the GPU: its weights, its KV cache for one sequence, and the scratch of a step
+/// Rows of a projection a program takes (llama.nova's matvec kernels)
+const ROWS: usize = 16;
+
+/// The device pointer `bytes` into a buffer: a view, as the kernels take q, k and v inside one buffer
+fn at(b: &Buffer, bytes: usize) -> Arg {
+    assert!(bytes <= b.bytes, "a view past a buffer's end");
+    Arg::Ptr(b.ptr + bytes as u64)
+}
+
+/// A model on the GPU: its weights, its KV cache for one sequence, and the buffers of a step. Fused as llama.nova's
+/// kernels are, a layer is 7 launches: RMSNorm with the q/k/v projection (their weights joined into one matrix when
+/// loaded), RoPE on q's and k's heads together, the key and value into the pool, attention, the output projection
+/// added into the residual, RMSNorm with gate/up (joined too), and SwiGLU's product into the down projection, added
+/// into the residual. RoPE's angles and the lengths are tables on the device, indexed by position (a pointer offset),
+/// and the token stays on the device: argmax writes it and embed reads it, so a generated token costs the host four
+/// bytes.
 pub struct GpuModel {
     pub gpu: Gpu,
     config: Config,
@@ -344,7 +368,9 @@ pub struct GpuModel {
     keys: Buffer,
     values: Buffer,
     table: Buffer,
-    lens: Buffer,
+    lens: Buffer, // p + 1 at p: the length after position p
+    cos: Buffer,  // [capacity, head_dim / 2]
+    sin: Buffer,
     capacity: usize, // positions the cache holds
     max_blocks: usize,
     scratch: std::collections::HashMap<&'static str, Buffer>,
@@ -352,38 +378,64 @@ pub struct GpuModel {
 }
 
 impl GpuModel {
-    /// The model's weights copied to the GPU as f32, and a cache of `capacity` positions
+    /// The model's weights copied to the GPU as f32, q/k/v and gate/up joined, and a cache of `capacity` positions
     pub fn new(model: &Model, kernels: &Path, capacity: usize) -> Result<GpuModel, Error> {
         let gpu = Gpu::open(kernels, &KERNELS)?;
         let c = model.config.clone();
+        let w = model.weights();
+        let read = |name: &str| -> Result<Vec<f32>, Error> {
+            let t = w
+                .tensor(name)
+                .ok_or_else(|| Error::Format(format!("no tensor '{name}'")))?;
+            Ok((0..t.len()).map(|i| t.get(i)).collect())
+        };
         let mut weights = std::collections::HashMap::new();
-        for e in model.weights().entries() {
-            if !e.name.starts_with("model.") && e.name != "lm_head.weight" {
-                continue;
+        let mut one = |name: String, values: Vec<f32>| -> Result<(), Error> {
+            weights.insert(name, gpu.upload(&values)?);
+            Ok(())
+        };
+        one("model.embed_tokens.weight".into(), read("model.embed_tokens.weight")?)?;
+        one("model.norm.weight".into(), read("model.norm.weight")?)?;
+        if !c.tied {
+            one("lm_head.weight".into(), read("lm_head.weight")?)?;
+        }
+        for l in 0..c.layers {
+            let p = |s: &str| format!("model.layers.{l}.{s}");
+            for s in [
+                "input_layernorm.weight",
+                "post_attention_layernorm.weight",
+                "self_attn.o_proj.weight",
+                "mlp.down_proj.weight",
+            ] {
+                one(p(s), read(&p(s))?)?;
             }
-            let t = model.weights().tensor(&e.name).unwrap();
-            let values: Vec<f32> = (0..t.len()).map(|i| t.get(i)).collect();
-            weights.insert(e.name.clone(), gpu.upload(&values)?);
+            let mut qkv = read(&p("self_attn.q_proj.weight"))?;
+            qkv.extend(read(&p("self_attn.k_proj.weight"))?);
+            qkv.extend(read(&p("self_attn.v_proj.weight"))?);
+            one(p("qkv"), qkv)?;
+            let mut gu = read(&p("mlp.gate_proj.weight"))?;
+            gu.extend(read(&p("mlp.up_proj.weight"))?);
+            one(p("gate_up"), gu)?;
         }
         let kv_dim = c.kv_heads * c.head_dim;
         let max_blocks = capacity.div_ceil(16);
         let pool = max_blocks * c.layers * 16 * kv_dim * 4;
         let table: Vec<i32> = (0..max_blocks as i32).collect();
+        let lens: Vec<i32> = (1..=capacity as i32).collect();
+        let (mut cos, mut sin) = (Vec::new(), Vec::new());
+        for pos in 0..capacity {
+            let (c2, s2) = crate::model::rope_angles(pos, c.head_dim, c.rope_theta);
+            cos.extend(c2);
+            sin.extend(s2);
+        }
         let mut scratch = std::collections::HashMap::new();
         for (name, n) in [
             ("x", c.hidden),
-            ("h", c.hidden),
-            ("q", c.heads * c.head_dim),
-            ("k", kv_dim),
-            ("v", kv_dim),
+            ("qkv", (c.heads + 2 * c.kv_heads) * c.head_dim),
             ("att", c.heads * c.head_dim),
-            ("o", c.hidden),
-            ("g", c.intermediate),
-            ("u", c.intermediate),
-            ("a", c.intermediate),
+            ("gu", 2 * c.intermediate),
             ("logits", c.vocab),
-            ("cos", c.head_dim / 2),
-            ("sin", c.head_dim / 2),
+            ("token", 1),
         ] {
             scratch.insert(name, gpu.alloc(n * 4)?);
         }
@@ -391,7 +443,9 @@ impl GpuModel {
             keys: gpu.alloc(pool)?,
             values: gpu.alloc(pool)?,
             table: gpu.upload(&table)?,
-            lens: gpu.alloc(4)?,
+            lens: gpu.upload(&lens)?,
+            cos: gpu.upload(&cos)?,
+            sin: gpu.upload(&sin)?,
             gpu,
             config: c,
             weights,
@@ -413,31 +467,14 @@ impl GpuModel {
         Arg::Ptr(self.scratch[name].ptr)
     }
 
-    fn matvec(&mut self, w: &str, x: &str, y: &str, rows: usize, cols: usize) -> Result<(), Error> {
-        let args = [
-            self.w(w)?,
-            self.s(x),
-            self.s(y),
-            Arg::I32(rows as i32),
-            Arg::I32(cols as i32),
-        ];
-        self.gpu.launch("matvec", (cdiv(rows, 64), 1, 1), &args)
+    /// Back to an empty cache (the weights stay)
+    pub fn reset(&mut self) {
+        self.pos = 0;
     }
 
-    fn norm(&mut self, x: &str, w: &str, out: &str) -> Result<(), Error> {
-        let c = &self.config;
-        let args = [
-            self.s(x),
-            self.w(w)?,
-            self.s(out),
-            Arg::I32(c.hidden as i32),
-            Arg::F32(c.eps),
-        ];
-        self.gpu.launch("rmsnorm", (1, 1, 1), &args)
-    }
-
-    /// The logits after `token`, its key and value added to the cache: model.rs's forward pass, on the GPU
-    pub fn forward(&mut self, token: u32) -> Result<Vec<f32>, Error> {
+    /// One step: `token` given (a prompt's), or None for the token the last step's argmax left on the device.
+    /// Leaves the logits and the next token (their argmax) on the device: [`GpuModel::logits`], [`GpuModel::next`].
+    pub fn step(&mut self, token: Option<u32>) -> Result<(), Error> {
         let c = self.config.clone();
         if self.pos == self.capacity {
             return Err(Error::CacheFull(format!(
@@ -445,82 +482,139 @@ impl GpuModel {
                 self.capacity
             )));
         }
-        let (pos, hd, kv_dim) = (self.pos, c.head_dim, c.kv_heads * c.head_dim);
-        let (cos, sin) = crate::model::rope_angles(pos, hd, c.rope_theta);
-        self.gpu.write(&self.scratch["cos"], &cos)?;
-        self.gpu.write(&self.scratch["sin"], &sin)?;
-        self.gpu.write(&self.lens, &[pos as i32 + 1])?;
+        if let Some(t) = token {
+            self.gpu.write(&self.scratch["token"], &[t as f32])?;
+        }
+        let (pos, hd, kv_dim, half) = (self.pos, c.head_dim, c.kv_heads * c.head_dim, c.head_dim / 2);
+        let (q_rows, gu_rows) = ((c.heads + 2 * c.kv_heads) * hd, 2 * c.intermediate);
+        let eps = Arg::F32(c.eps);
+        let i = |n: usize| Arg::I32(n as i32);
         let args = [
             self.w("model.embed_tokens.weight")?,
+            self.s("token"),
             self.s("x"),
-            Arg::I32(token as i32),
-            Arg::I32(c.hidden as i32),
+            i(c.hidden),
         ];
         self.gpu.launch("embed", (cdiv(c.hidden, 64), 1, 1), &args)?;
+        let qkv = &self.scratch["qkv"];
+        let (q, k, v) = (
+            at(qkv, 0),
+            at(qkv, c.heads * hd * 4),
+            at(qkv, (c.heads * hd + kv_dim) * 4),
+        );
+        let (cos, sin) = (at(&self.cos, pos * half * 4), at(&self.sin, pos * half * 4));
+        let len = at(&self.lens, pos * 4);
         for l in 0..c.layers {
             let p = |s: &str| format!("model.layers.{l}.{s}");
-            self.norm("x", &p("input_layernorm.weight"), "h")?;
-            self.matvec(&p("self_attn.q_proj.weight"), "h", "q", c.heads * hd, c.hidden)?;
-            self.matvec(&p("self_attn.k_proj.weight"), "h", "k", kv_dim, c.hidden)?;
-            self.matvec(&p("self_attn.v_proj.weight"), "h", "v", kv_dim, c.hidden)?;
-            let (cs, sn) = (self.s("cos"), self.s("sin"));
-            let (q, k) = (self.s("q"), self.s("k"));
-            self.gpu
-                .launch("rope", (c.heads as u32, 1, 1), &[q, cs, sn, Arg::I32(hd as i32)])?;
-            self.gpu
-                .launch("rope", (c.kv_heads as u32, 1, 1), &[k, cs, sn, Arg::I32(hd as i32)])?;
             let args = [
-                self.s("k"),
-                self.s("v"),
-                Arg::Ptr(self.keys.ptr),
-                Arg::Ptr(self.values.ptr),
-                Arg::I32((pos / 16) as i32),
-                Arg::I32((pos % 16) as i32),
-                Arg::I32(l as i32),
-                Arg::I32(c.layers as i32),
-                Arg::I32(kv_dim as i32),
+                self.s("x"),
+                self.w(&p("input_layernorm.weight"))?,
+                self.w(&p("qkv"))?,
+                q,
+                i(q_rows),
+                i(c.hidden),
+                eps,
+            ];
+            self.gpu.launch("norm_matvec", (cdiv(q_rows, ROWS), 1, 1), &args)?;
+            self.gpu
+                .launch("rope", ((c.heads + c.kv_heads) as u32, 1, 1), &[q, cos, sin, i(hd)])?;
+            let pool = (Arg::Ptr(self.keys.ptr), Arg::Ptr(self.values.ptr));
+            let args = [
+                k,
+                v,
+                pool.0,
+                pool.1,
+                i(pos / 16),
+                i(pos % 16),
+                i(l),
+                i(c.layers),
+                i(kv_dim),
             ];
             self.gpu.launch("kv_store", (cdiv(kv_dim, 64), 1, 1), &args)?;
             let args = [
-                self.s("q"),
-                Arg::Ptr(self.keys.ptr),
-                Arg::Ptr(self.values.ptr),
+                q,
+                pool.0,
+                pool.1,
                 Arg::Ptr(self.table.ptr),
-                Arg::Ptr(self.lens.ptr),
+                len,
                 self.s("att"),
-                Arg::I32(pos as i32 + 1),
-                Arg::I32(self.max_blocks as i32),
-                Arg::I32(l as i32),
-                Arg::I32(c.layers as i32),
-                Arg::I32(c.heads as i32),
-                Arg::I32(c.kv_heads as i32),
-                Arg::I32(hd as i32),
+                i(pos + 1),
+                i(self.max_blocks),
+                i(l),
+                i(c.layers),
+                i(c.heads),
+                i(c.kv_heads),
+                i(hd),
                 Arg::F32(1.0 / (hd as f32).sqrt()),
             ];
             self.gpu.launch("attend", (1, c.heads as u32, 1), &args)?;
-            self.matvec(&p("self_attn.o_proj.weight"), "att", "o", c.hidden, c.heads * hd)?;
-            let args = [self.s("x"), self.s("o"), Arg::I32(c.hidden as i32)];
-            self.gpu.launch("residual", (cdiv(c.hidden, 64), 1, 1), &args)?;
-            self.norm("x", &p("post_attention_layernorm.weight"), "h")?;
-            self.matvec(&p("mlp.gate_proj.weight"), "h", "g", c.intermediate, c.hidden)?;
-            self.matvec(&p("mlp.up_proj.weight"), "h", "u", c.intermediate, c.hidden)?;
-            let args = [self.s("g"), self.s("u"), self.s("a"), Arg::I32(c.intermediate as i32)];
-            self.gpu.launch("swiglu", (cdiv(c.intermediate, 64), 1, 1), &args)?;
-            self.matvec(&p("mlp.down_proj.weight"), "a", "o", c.hidden, c.intermediate)?;
-            let args = [self.s("x"), self.s("o"), Arg::I32(c.hidden as i32)];
-            self.gpu.launch("residual", (cdiv(c.hidden, 64), 1, 1), &args)?;
+            let args = [
+                self.w(&p("self_attn.o_proj.weight"))?,
+                self.s("att"),
+                self.s("x"),
+                i(c.hidden),
+                i(c.heads * hd),
+            ];
+            self.gpu.launch("matvec_add", (cdiv(c.hidden, ROWS), 1, 1), &args)?;
+            let args = [
+                self.s("x"),
+                self.w(&p("post_attention_layernorm.weight"))?,
+                self.w(&p("gate_up"))?,
+                self.s("gu"),
+                i(gu_rows),
+                i(c.hidden),
+                eps,
+            ];
+            self.gpu.launch("norm_matvec", (cdiv(gu_rows, ROWS), 1, 1), &args)?;
+            let args = [
+                self.w(&p("mlp.down_proj.weight"))?,
+                self.s("gu"),
+                self.s("x"),
+                i(c.hidden),
+                i(c.intermediate),
+            ];
+            self.gpu
+                .launch("swiglu_matvec_add", (cdiv(c.hidden, ROWS), 1, 1), &args)?;
         }
-        self.norm("x", "model.norm.weight", "h")?;
         let head = if c.tied {
             "model.embed_tokens.weight"
         } else {
             "lm_head.weight"
         };
-        self.matvec(head, "h", "logits", c.vocab, c.hidden)?;
-        let mut logits = vec![0.0f32; c.vocab];
-        self.gpu.read(&self.scratch["logits"], &mut logits)?;
+        let args = [
+            self.s("x"),
+            self.w("model.norm.weight")?,
+            self.w(head)?,
+            self.s("logits"),
+            i(c.vocab),
+            i(c.hidden),
+            eps,
+        ];
+        self.gpu.launch("norm_matvec", (cdiv(c.vocab, ROWS), 1, 1), &args)?;
+        self.gpu
+            .launch("argmax", (1, 1, 1), &[self.s("logits"), self.s("token"), i(c.vocab)])?;
         self.pos += 1;
+        Ok(())
+    }
+
+    /// The last step's logits, copied to the host
+    pub fn logits(&self) -> Result<Vec<f32>, Error> {
+        let mut logits = vec![0.0f32; self.config.vocab];
+        self.gpu.read(&self.scratch["logits"], &mut logits)?;
         Ok(logits)
+    }
+
+    /// The token the last step's argmax chose, copied to the host (four bytes)
+    pub fn next(&self) -> Result<u32, Error> {
+        let mut t = [0.0f32];
+        self.gpu.read(&self.scratch["token"], &mut t)?;
+        Ok(t[0] as u32)
+    }
+
+    /// The logits after `token`, its key and value added to the cache: model.rs's forward pass, on the GPU
+    pub fn forward(&mut self, token: u32) -> Result<Vec<f32>, Error> {
+        self.step(Some(token))?;
+        self.logits()
     }
 }
 
@@ -529,7 +623,14 @@ impl Drop for GpuModel {
         let none = || Buffer { ptr: 0, bytes: 0 };
         let mut all: Vec<Buffer> = self.weights.drain().map(|(_, b)| b).collect();
         all.extend(self.scratch.drain().map(|(_, b)| b));
-        for b in [&mut self.keys, &mut self.values, &mut self.table, &mut self.lens] {
+        for b in [
+            &mut self.keys,
+            &mut self.values,
+            &mut self.table,
+            &mut self.lens,
+            &mut self.cos,
+            &mut self.sin,
+        ] {
             all.push(std::mem::replace(b, none()));
         }
         for b in all {
