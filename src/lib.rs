@@ -19,11 +19,13 @@ pub mod kv;
 mod map;
 pub mod model;
 pub mod safetensors;
+pub mod serve;
 pub mod tokenizer;
 pub mod weights;
 
 pub use kv::{BlockPool, KvCache, KvStore, SeqId};
 pub use model::{Config, Model};
+pub use serve::{Engine, Plan, Policy, Request};
 pub use tokenizer::Tokenizer;
 pub use weights::{Dtype, TensorRef, WeightsFile};
 

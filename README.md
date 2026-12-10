@@ -103,11 +103,48 @@ The tokens themselves in the first workload take 44.5 MiB: the paged cache holds
 is part empty), the contiguous one three times as much. Reading keys through a block table costs about 4% of decoding
 speed. Sharing the prompt saves memory and also compute: the prompt is computed once, not once per sample.
 
+## L4: serving within a memory budget
+
+`src/serve.rs`. A token's keys and values take the same bytes in every request, and the weights' bytes are known
+when the file is opened, so a budget decides how many KV blocks there are before the first token (`Plan`):
+
+```
+novalm plan smollm2-135m.nvw 512MiB
+  weights                    256.6 MiB
+  a forward pass               0.2 MiB (at 8192 tokens of context)
+  keys and values            254.5 MiB: 362 blocks of 16 tokens (45.0 KiB a token), 5792 tokens in all
+  sequences at the longest context (8192): 0 at once
+```
+
+A request that could not fit even alone is refused when it is submitted, not stopped halfway. The scheduler
+(`Engine`) serves the rest one step at a time (a token for every running sequence) without ever holding more blocks
+than the plan has, by one of two policies:
+
+- **Reserve**: admit a request only when its worst case (its prompt and every token it may generate) fits beside
+  those running. Never preempts.
+- **Preempt**: admit a request when its prompt fits now. When a sequence needs a block and none is free, preempt the
+  sequence admitted last: free its blocks, queue it again with its tokens, and recompute it when there is room.
+
+Each request's tokens are those it produces alone under either policy: checked with a stand-in model at four budget
+sizes, and with SmolLM2-135M in a four-block budget that forces preemption (`tests/smollm2.rs`, in CI).
+
+`novalm serve-bench smollm2-135m.nvw 285MiB`: 16 requests whose worst cases take 80 blocks, in a budget of 40:
+
+| Policy | Steps | Sequences at once | Peak blocks | Preemptions | Time (one thread) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Reserve | 148 | 5.1 | 28 of 40 | 0 | 23.5 s |
+| Preempt | 114 | 6.9 | 40 of 40 | 12 (563 tokens recomputed) | 34.3 s |
+
+Both gave every request the same 746 tokens. Preempting uses the whole budget and finishes in 23% fewer steps; on
+one CPU thread every token costs the same whatever the batch, so its recomputation costs time, while on hardware
+that runs a step's sequences together (a GPU) time follows steps. Reserving leaves 30% of the budget unused at its
+peak and never wastes work. Which is better is a property of the hardware and the workload, decidable ahead from the
+same numbers.
+
 ## Next
 
 | | |
 | --- | --- |
-| L4 | The cache's size from a memory budget: admission and preemption decided ahead |
 | L5 | A C interface and `lm_*` built-ins in Nova; RAG with NovaDB |
 
 ## License

@@ -160,3 +160,38 @@ fn forked_sequences_share_the_prompt() {
     // 17 tokens each: 5 blocks of 4, the first one shared by all three
     assert_eq!(stats.blocks_in_use, prompt_blocks - 1 + 3 * 4);
 }
+
+// Served within a budget too small for all at once, preempting and recomputing: each request's tokens are its
+// greedy tokens alone
+#[test]
+fn a_budget_preempts_and_recomputes_without_changing_tokens() {
+    use novalm::{Engine, Plan, Policy, Request};
+    let Some(model) = model() else { return };
+    let f = fixture();
+    let prompts: Vec<Vec<u32>> = f
+        .get("prompts")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| ids(p.get("ids").unwrap()))
+        .collect();
+    let plan = Plan {
+        blocks: 4, // 16 tokens of blocks of 4: one request at a time when they grow
+        ..Plan::new(&model.config, model.weights().tensor_bytes(), 1 << 30, 4, 64).unwrap()
+    };
+    let mut engine = Engine::new(&model, &model.config, plan, Policy::Preempt);
+    for p in &prompts {
+        engine
+            .submit(Request {
+                prompt: p.clone(),
+                max_tokens: 6,
+            })
+            .unwrap();
+    }
+    let report = engine.run().unwrap();
+    assert!(report.preemptions > 0 && report.peak_blocks <= 4);
+    for (p, out) in prompts.iter().zip(&report.outputs) {
+        assert_eq!(*out, model.generate_greedy(p, 6).unwrap());
+    }
+}

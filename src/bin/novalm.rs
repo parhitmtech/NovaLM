@@ -6,6 +6,8 @@
 //!   novalm verify smollm2-135m.nvw [models/SmolLM2-135M]            checksums; and every tensor against the safetensors
 //!   novalm generate smollm2-135m.nvw "Once upon a time" [--tokens 64]   greedy text, and how fast
 //!   novalm kv-bench smollm2-135m.nvw                                 the paged KV cache against the contiguous one
+//!   novalm plan smollm2-135m.nvw 512MiB                              what a memory budget holds: blocks, tokens, sequences
+//!   novalm serve-bench smollm2-135m.nvw 300MiB                       serving within a budget: reserving, or preempting
 //!
 //! fetch uses curl (NovaLM has no dependencies, so no TLS of its own); a gated model needs HF_TOKEN set.
 
@@ -13,7 +15,7 @@ use novalm::json::Json;
 use novalm::model::argmax;
 use novalm::safetensors::SafeTensors;
 use novalm::weights::{self, Dtype, WeightsFile};
-use novalm::{BlockPool, KvCache, Model, SeqId, Tokenizer};
+use novalm::{BlockPool, Engine, KvCache, Model, Plan, Policy, SeqId, Tokenizer};
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
@@ -33,10 +35,12 @@ fn main() {
         ["verify", file] => verify(Path::new(file), None),
         ["verify", file, dir] => verify(Path::new(file), Some(Path::new(dir))),
         ["kv-bench", file] => kv_bench(Path::new(file)),
+        ["plan", file, budget] => plan(Path::new(file), budget),
+        ["serve-bench", file, budget] => serve_bench(Path::new(file), budget),
         ["generate", file, prompt] => generate(Path::new(file), prompt, 64),
         ["generate", file, prompt, "--tokens", n] => n.parse().map_err(Into::into).and_then(|n| generate(Path::new(file), prompt, n)),
         _ => Err(
-            "usage: novalm fetch REPO DIR | convert DIR OUT.nvw [--f32] | info FILE.nvw | verify FILE.nvw [DIR] | generate FILE.nvw PROMPT [--tokens N] | kv-bench FILE.nvw".into(),
+            "usage: novalm fetch REPO DIR | convert DIR OUT.nvw [--f32] | info FILE.nvw | verify FILE.nvw [DIR] | generate FILE.nvw PROMPT [--tokens N] | kv-bench FILE.nvw | plan FILE.nvw BUDGET | serve-bench FILE.nvw BUDGET".into(),
         ),
     };
     if let Err(e) = result {
@@ -405,4 +409,99 @@ fn nth_best(logits: &[f32], n: usize) -> u32 {
     let mut order: Vec<usize> = (0..logits.len()).collect();
     order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
     order[n] as u32
+}
+
+// "300MiB", "2GiB", "1000000"
+fn parse_size(s: &str) -> Result<usize> {
+    let units = [("KiB", 1usize << 10), ("MiB", 1 << 20), ("GiB", 1 << 30), ("B", 1)];
+    for (suffix, scale) in units {
+        if let Some(n) = s.strip_suffix(suffix) {
+            return Ok((n.trim().parse::<f64>()? * scale as f64) as usize);
+        }
+    }
+    Ok(s.parse()?)
+}
+
+fn plan(file: &Path, budget: &str) -> Result<()> {
+    let model = Model::new(WeightsFile::open(file)?)?;
+    let c = &model.config;
+    let p = Plan::new(
+        c,
+        model.weights().tensor_bytes(),
+        parse_size(budget)?,
+        16,
+        c.max_positions,
+    )?;
+    println!("a budget of {:.1} MiB for {}:", mib(p.budget), file.display());
+    println!("  weights                 {:>8.1} MiB", mib(p.weights));
+    println!(
+        "  a forward pass          {:>8.1} MiB (at {} tokens of context)",
+        mib(p.scratch),
+        c.max_positions
+    );
+    println!(
+        "  keys and values         {:>8.1} MiB: {} blocks of {} tokens ({:.1} KiB a token), {} tokens in all",
+        mib(p.blocks * p.block_bytes),
+        p.blocks,
+        p.block_tokens,
+        (p.block_bytes / p.block_tokens) as f64 / 1024.0,
+        p.tokens()
+    );
+    println!(
+        "  sequences at the longest context ({}): {} at once",
+        c.max_positions,
+        p.blocks / p.blocks_for(c.max_positions)
+    );
+    Ok(())
+}
+
+fn serve_bench(file: &Path, budget: &str) -> Result<()> {
+    let model = Model::new(WeightsFile::open(file)?)?;
+    let tokenizer = Tokenizer::from_json(model.weights().tokenizer()?)?;
+    let c = &model.config;
+    let story = tokenizer.encode(&STORY.repeat(4));
+    let requests: Vec<novalm::Request> = (0..16)
+        .map(|i| novalm::Request {
+            prompt: story[i * 5..i * 5 + 8 + (i * 29) % 57].to_vec(),
+            max_tokens: 8 + (i * 47) % 81,
+        })
+        .collect();
+    let plan = Plan::new(c, model.weights().tensor_bytes(), parse_size(budget)?, 16, 256)?;
+    let worst: usize = requests
+        .iter()
+        .map(|r| plan.blocks_for(r.prompt.len() + r.max_tokens))
+        .sum();
+    println!(
+        "{} requests (prompts 8-64 tokens, up to 8-88 more); their worst cases take {worst} blocks; the budget, {:.1} MiB, holds {} beside the weights",
+        requests.len(),
+        mib(plan.budget),
+        plan.blocks
+    );
+    let mut outputs = Vec::new();
+    for policy in [Policy::Reserve, Policy::Preempt] {
+        let mut engine = Engine::new(&model, c, plan, policy);
+        for r in &requests {
+            engine.submit(r.clone())?;
+        }
+        let t0 = Instant::now();
+        let r = engine.run()?;
+        let secs = t0.elapsed().as_secs_f64();
+        println!(
+            "  {policy:?}: {} tokens in {} steps, {:.1} sequences at once, peak {} of {} blocks, {} preemptions ({} tokens recomputed), {:.2} s",
+            r.generated,
+            r.steps,
+            r.running_sum as f64 / r.steps as f64,
+            r.peak_blocks,
+            plan.blocks,
+            r.preemptions,
+            r.recomputed,
+            secs
+        );
+        outputs.push(r.outputs);
+    }
+    if outputs[0] != outputs[1] {
+        return Err("the two policies' tokens differ".into());
+    }
+    println!("  the same tokens for every request under both policies");
+    Ok(())
 }
