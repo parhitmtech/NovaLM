@@ -53,7 +53,7 @@ fn logits_and_greedy_tokens_match_transformers() {
         let text = p.get("text").unwrap().as_str().unwrap();
         let prompt = ids(p.get("ids").unwrap());
         let mut cache = KvCache::new(&model.config, prompt.len());
-        let logits = model.prefill(&prompt, &mut cache);
+        let logits = model.prefill(&prompt, &mut cache).unwrap();
 
         let argmaxes: Vec<u32> = logits.iter().map(|l| argmax(l) as u32).collect();
         assert_eq!(
@@ -71,7 +71,7 @@ fn logits_and_greedy_tokens_match_transformers() {
             assert!(diff < 2e-3, "{text:?}: token {id}'s logit differs by {diff}");
         }
 
-        let greedy = model.generate_greedy(&prompt, 24);
+        let greedy = model.generate_greedy(&prompt, 24).unwrap();
         assert_eq!(
             greedy,
             ids(p.get("greedy").unwrap()),
@@ -79,4 +79,84 @@ fn logits_and_greedy_tokens_match_transformers() {
         );
     }
     eprintln!("largest logit difference from transformers: {largest:.2e}");
+}
+
+// The paged cache gives the contiguous cache's logits, bit for bit: the same keys and values, read through a block
+// table
+#[test]
+fn paged_cache_is_the_contiguous_cache() {
+    use novalm::{BlockPool, KvStore};
+    let Some(model) = model() else { return };
+    let f = fixture();
+    let prompt = ids(f.get("prompts").unwrap().as_array().unwrap()[2].get("ids").unwrap());
+    let mut flat = KvCache::new(&model.config, 64);
+    let mut pool = BlockPool::new(&model.config, 16, 4); // small blocks: the 9-token prompt spans three
+    let seq = pool.new_sequence();
+    let mut tokens = prompt.clone();
+    for i in 0..40 {
+        let a = model.forward(tokens[i], &mut flat).unwrap();
+        let b = model.forward(tokens[i], &mut pool.view(seq)).unwrap();
+        assert!(
+            a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()),
+            "position {i}"
+        );
+        if i + 1 == tokens.len() {
+            tokens.push(argmax(&a) as u32);
+        }
+    }
+    assert_eq!(pool.table(seq).len(), 10, "40 tokens in blocks of 4");
+    assert!(pool.view(seq).begin_token().is_ok());
+}
+
+// Forked from one prompt, each sequence continues as if it had run alone: its logits are those of a contiguous cache
+// fed the prompt and its own tokens. The prompt's blocks are held once.
+#[test]
+fn forked_sequences_share_the_prompt() {
+    use novalm::BlockPool;
+    let Some(model) = model() else { return };
+    let f = fixture();
+    let prompt = ids(f.get("prompts").unwrap().as_array().unwrap()[0].get("ids").unwrap()); // 5 tokens
+    let mut pool = BlockPool::new(&model.config, 32, 4);
+    let root = pool.new_sequence();
+    let last = model.prefill(&prompt, &mut pool.view(root)).unwrap().pop().unwrap();
+    let prompt_blocks = pool.stats().blocks_in_use;
+
+    // three continuations: the three most likely first tokens, then greedy
+    let mut order: Vec<usize> = (0..last.len()).collect();
+    order.sort_by(|&a, &b| last[b].total_cmp(&last[a]));
+    // forked, then the root ended: the three hold the prompt's blocks
+    let seqs: Vec<_> = (0..3).map(|_| pool.fork(root)).collect();
+    pool.free_sequence(root);
+
+    let mut runs = Vec::new();
+    for (&first, &seq) in order[..3].iter().zip(&seqs) {
+        let mut tokens = vec![first as u32];
+        let mut logits = Vec::new();
+        for _ in 0..12 {
+            let l = model.forward(*tokens.last().unwrap(), &mut pool.view(seq)).unwrap();
+            tokens.push(argmax(&l) as u32);
+            logits.push(l);
+        }
+        runs.push((tokens, logits));
+    }
+
+    let stats = pool.stats();
+    assert_eq!(
+        stats.copies, 2,
+        "the shared partial block is copied by the first two to write; the third owns it"
+    );
+
+    for (tokens, logits) in &runs {
+        let mut flat = KvCache::new(&model.config, 32);
+        model.prefill(&prompt, &mut flat).unwrap();
+        let mut want = Vec::new();
+        for &t in &tokens[..12] {
+            want.push(model.forward(t, &mut flat).unwrap());
+        }
+        for (a, b) in want.iter().zip(logits) {
+            assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()));
+        }
+    }
+    // 17 tokens each: 5 blocks of 4, the first one shared by all three
+    assert_eq!(stats.blocks_in_use, prompt_blocks - 1 + 3 * 4);
 }

@@ -78,11 +78,35 @@ though each weight is widened to f32 as it is read.
 
 The KV cache here is contiguous, allocated for the longest sequence up front: the baseline for L3.
 
+## L3: a paged KV cache
+
+`src/kv.rs`, as vLLM's PagedAttention: one pool of blocks of 16 tokens (every layer's keys and values for those
+positions), shared by all sequences. A sequence is a block table; attention reads position p from slot p % 16 of
+block table[p / 16]. A sequence holds only the blocks it has filled. `fork` makes a sequence that shares all of
+another's blocks (the samples of one prompt): blocks have reference counts, full blocks are never written again, and
+the shared, partly filled last block is copied by the first sequence to write into it (copy-on-write). The forward
+pass runs on either cache through one interface (`KvStore`).
+
+Checked: the paged cache gives the contiguous cache's logits bit for bit over 40 tokens spanning ten blocks, and
+three sequences forked from one prompt each give exactly the logits of a contiguous run of their own tokens, with the
+prompt's full block held once (`tests/smollm2.rs`, in CI).
+
+`novalm kv-bench smollm2-135m.nvw`, both caches serving the same requests with identical tokens (one thread, f32 keys
+and values: 45 KiB a token):
+
+| Workload | Contiguous | Paged |
+| --- | ---: | ---: |
+| 12 requests served together, 1,012 tokens (prompts 4–64, outputs 8–96); a contiguous cache reserves the 256-token context allowed, since a request's length is not known when it starts | 135.0 MiB, 31.9 tokens/s | **49.2 MiB** at the peak, 30.6 tokens/s |
+| One 200-token prompt, 8 continuations of 24 tokens (the most likely first tokens, then greedy) | 78.8 MiB, 40.3 s: the prompt held and computed 8 times | **19.7 MiB**, **7.95 s**: computed once, forked; 7 blocks copied on write |
+
+The tokens themselves in the first workload take 44.5 MiB: the paged cache holds 10% more (each sequence's last block
+is part empty), the contiguous one three times as much. Reading keys through a block table costs about 4% of decoding
+speed. Sharing the prompt saves memory and also compute: the prompt is computed once, not once per sample.
+
 ## Next
 
 | | |
 | --- | --- |
-| L3 | A paged KV cache: blocks, block tables, prefix sharing with copy-on-write |
 | L4 | The cache's size from a memory budget: admission and preemption decided ahead |
 | L5 | A C interface and `lm_*` built-ins in Nova; RAG with NovaDB |
 

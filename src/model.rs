@@ -16,6 +16,7 @@
 
 use crate::Error;
 use crate::json::Json;
+pub use crate::kv::{KvCache, KvStore};
 use crate::weights::{Dtype, TensorRef, WeightsFile};
 
 /// What config.json says of the model's shape
@@ -145,11 +146,11 @@ impl Model {
         self.w(&format!("model.layers.{l}.{s}"))
     }
 
-    /// The logits of the token after `token`, at position pos, appending its keys and values to cache
-    pub fn forward(&self, token: u32, cache: &mut KvCache) -> Vec<f32> {
+    /// The logits of the token after `token`, appending its keys and values to cache (Error::CacheFull if it has no
+    /// room)
+    pub fn forward<C: KvStore + ?Sized>(&self, token: u32, cache: &mut C) -> Result<Vec<f32>, Error> {
         let c = &self.config;
-        let pos = cache.len;
-        assert!(pos < cache.capacity, "the KV cache is full ({} tokens)", cache.capacity);
+        let pos = cache.begin_token()?;
         let (hd, kvd) = (c.head_dim, c.kv_heads * c.head_dim);
         let group = c.heads / c.kv_heads;
         let scale = 1.0 / (hd as f32).sqrt();
@@ -198,23 +199,23 @@ impl Model {
             matvec(&self.layer(l, "mlp.down_proj.weight"), &gate, &mut o);
             x.iter_mut().zip(&o).for_each(|(a, b)| *a += b);
         }
-        cache.len += 1;
+        cache.end_token();
         rmsnorm(&x.clone(), &self.w("model.norm.weight"), c.eps, &mut x);
         let head = if c.tied { embed } else { self.w("lm_head.weight") };
         let mut logits = vec![0.0; c.vocab];
         matvec(&head, &x, &mut logits);
-        logits
+        Ok(logits)
     }
 
-    /// The logits after each of tokens, fed in order from the cache's current position
-    pub fn prefill(&self, tokens: &[u32], cache: &mut KvCache) -> Vec<Vec<f32>> {
+    /// The logits after each of tokens, fed in order after what the cache holds
+    pub fn prefill<C: KvStore + ?Sized>(&self, tokens: &[u32], cache: &mut C) -> Result<Vec<Vec<f32>>, Error> {
         tokens.iter().map(|&t| self.forward(t, cache)).collect()
     }
 
     /// Greedy generation: up to n tokens after the prompt, stopping at the end-of-sequence token
-    pub fn generate_greedy(&self, prompt: &[u32], n: usize) -> Vec<u32> {
+    pub fn generate_greedy(&self, prompt: &[u32], n: usize) -> Result<Vec<u32>, Error> {
         let mut cache = KvCache::new(&self.config, prompt.len() + n);
-        let mut logits = self.prefill(prompt, &mut cache).pop().unwrap_or_default();
+        let mut logits = self.prefill(prompt, &mut cache)?.pop().unwrap_or_default();
         let mut out = Vec::new();
         for _ in 0..n {
             let next = argmax(&logits) as u32;
@@ -222,60 +223,9 @@ impl Model {
             if Some(next) == self.config.eos {
                 break;
             }
-            logits = self.forward(next, &mut cache);
+            logits = self.forward(next, &mut cache)?;
         }
-        out
-    }
-}
-
-/// The keys and values of every token so far, contiguous: [layer][position][kv head][head dim], for capacity
-/// positions, allocated up front (the baseline the paged cache of L3 is measured against)
-pub struct KvCache {
-    keys: Vec<f32>,
-    values: Vec<f32>,
-    pub len: usize,
-    pub capacity: usize,
-    kv_dim: usize,
-    head_dim: usize,
-}
-
-impl KvCache {
-    pub fn new(c: &Config, capacity: usize) -> KvCache {
-        let kv_dim = c.kv_heads * c.head_dim;
-        let n = c.layers * capacity * kv_dim;
-        KvCache {
-            keys: vec![0.0; n],
-            values: vec![0.0; n],
-            len: 0,
-            capacity,
-            kv_dim,
-            head_dim: c.head_dim,
-        }
-    }
-
-    /// The bytes it holds
-    pub fn bytes(&self) -> usize {
-        (self.keys.len() + self.values.len()) * 4
-    }
-
-    fn at(&self, layer: usize, pos: usize) -> usize {
-        (layer * self.capacity + pos) * self.kv_dim
-    }
-
-    fn store(&mut self, layer: usize, pos: usize, k: &[f32], v: &[f32]) {
-        let i = self.at(layer, pos);
-        self.keys[i..i + self.kv_dim].copy_from_slice(k);
-        self.values[i..i + self.kv_dim].copy_from_slice(v);
-    }
-
-    fn key(&self, layer: usize, pos: usize, head: usize) -> &[f32] {
-        let i = self.at(layer, pos) + head * self.head_dim;
-        &self.keys[i..i + self.head_dim]
-    }
-
-    fn value(&self, layer: usize, pos: usize, head: usize) -> &[f32] {
-        let i = self.at(layer, pos) + head * self.head_dim;
-        &self.values[i..i + self.head_dim]
+        Ok(out)
     }
 }
 

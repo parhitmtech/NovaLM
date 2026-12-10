@@ -5,6 +5,7 @@
 //!   novalm info smollm2-135m.nvw                                    what the file holds, and how long opening it took
 //!   novalm verify smollm2-135m.nvw [models/SmolLM2-135M]            checksums; and every tensor against the safetensors
 //!   novalm generate smollm2-135m.nvw "Once upon a time" [--tokens 64]   greedy text, and how fast
+//!   novalm kv-bench smollm2-135m.nvw                                 the paged KV cache against the contiguous one
 //!
 //! fetch uses curl (NovaLM has no dependencies, so no TLS of its own); a gated model needs HF_TOKEN set.
 
@@ -12,7 +13,7 @@ use novalm::json::Json;
 use novalm::model::argmax;
 use novalm::safetensors::SafeTensors;
 use novalm::weights::{self, Dtype, WeightsFile};
-use novalm::{KvCache, Model, Tokenizer};
+use novalm::{BlockPool, KvCache, Model, SeqId, Tokenizer};
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
@@ -31,10 +32,11 @@ fn main() {
         ["info", file] => info(Path::new(file)),
         ["verify", file] => verify(Path::new(file), None),
         ["verify", file, dir] => verify(Path::new(file), Some(Path::new(dir))),
+        ["kv-bench", file] => kv_bench(Path::new(file)),
         ["generate", file, prompt] => generate(Path::new(file), prompt, 64),
         ["generate", file, prompt, "--tokens", n] => n.parse().map_err(Into::into).and_then(|n| generate(Path::new(file), prompt, n)),
         _ => Err(
-            "usage: novalm fetch REPO DIR | convert DIR OUT.nvw [--f32] | info FILE.nvw | verify FILE.nvw [DIR] | generate FILE.nvw PROMPT [--tokens N]".into(),
+            "usage: novalm fetch REPO DIR | convert DIR OUT.nvw [--f32] | info FILE.nvw | verify FILE.nvw [DIR] | generate FILE.nvw PROMPT [--tokens N] | kv-bench FILE.nvw".into(),
         ),
     };
     if let Err(e) = result {
@@ -166,7 +168,7 @@ fn generate(file: &Path, prompt: &str, tokens: usize) -> Result<()> {
     }
     let mut cache = KvCache::new(&model.config, ids.len() + tokens);
     let t0 = Instant::now();
-    let mut logits = model.prefill(&ids, &mut cache).pop().unwrap();
+    let mut logits = model.prefill(&ids, &mut cache)?.pop().unwrap();
     let prefill = t0.elapsed().as_secs_f64();
     print!("{prompt}");
     let t0 = Instant::now();
@@ -182,7 +184,7 @@ fn generate(file: &Path, prompt: &str, tokens: usize) -> Result<()> {
         let after = tokenizer.decode(&out, false);
         print!("{}", after.strip_prefix(&before).unwrap_or(""));
         std::io::stdout().flush()?;
-        logits = model.forward(next, &mut cache);
+        logits = model.forward(next, &mut cache)?;
     }
     let decode = t0.elapsed().as_secs_f64();
     eprintln!(
@@ -196,4 +198,211 @@ fn generate(file: &Path, prompt: &str, tokens: usize) -> Result<()> {
         cache.capacity
     );
     Ok(())
+}
+
+// A story to cut prompts from: any text works, this one tokenizes to a few hundred tokens
+const STORY: &str = "The lighthouse keeper had lived on the island for thirty years. Every evening she climbed the one \
+hundred and twelve steps to the lamp, trimmed the wick, wound the clockwork that turned the lens, and wrote the \
+weather in a book that nobody read. Ships passed in the night and never knew her name. One autumn a storm came that \
+was worse than any she remembered: the wind tore slates from the roof, the sea climbed the rocks, and the lamp \
+flickered as the glass shook in its frame. Far out, a small fishing boat was turning in circles, its engine dead, its \
+crew waving a torch. She could not reach them, but she could keep the light burning, so she sat beside it all night, \
+feeding it oil and wiping the salt from the glass, until the grey morning showed the boat safe in the lee of the \
+island. The crew came ashore at noon with bread, cheese and a bottle of wine, and for the first time in thirty years \
+someone read the weather book. ";
+
+struct Request {
+    prompt: Vec<u32>,
+    out: usize,
+}
+
+// Runs requests together, one token for every unfinished one per step, as a server batches them: each through a
+// cache made by store_for; the tokens each produced
+fn serve<S: KvStoreHandle>(model: &Model, requests: &[Request], store: &mut S) -> Result<Vec<Vec<u32>>> {
+    let n = requests.len();
+    let mut out: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut next: Vec<u32> = vec![0; n];
+    for (i, r) in requests.iter().enumerate() {
+        let logits = store.with(i, |c| model.prefill(&r.prompt, c))?.pop().unwrap();
+        next[i] = argmax(&logits) as u32;
+    }
+    loop {
+        let mut active = false;
+        for (i, r) in requests.iter().enumerate() {
+            if out[i].len() == r.out {
+                continue;
+            }
+            active = true;
+            out[i].push(next[i]);
+            if out[i].len() < r.out {
+                let logits = store.with(i, |c| model.forward(next[i], c))?;
+                next[i] = argmax(&logits) as u32;
+            }
+        }
+        if !active {
+            return Ok(out);
+        }
+    }
+}
+
+// A cache for each request: contiguous ones, or sequences of one pool
+trait KvStoreHandle {
+    fn with<T>(
+        &mut self,
+        i: usize,
+        f: impl FnOnce(&mut dyn novalm::KvStore) -> std::result::Result<T, novalm::Error>,
+    ) -> Result<T>;
+}
+
+impl KvStoreHandle for Vec<KvCache> {
+    fn with<T>(
+        &mut self,
+        i: usize,
+        f: impl FnOnce(&mut dyn novalm::KvStore) -> std::result::Result<T, novalm::Error>,
+    ) -> Result<T> {
+        Ok(f(&mut self[i])?)
+    }
+}
+
+impl KvStoreHandle for (BlockPool, Vec<SeqId>) {
+    fn with<T>(
+        &mut self,
+        i: usize,
+        f: impl FnOnce(&mut dyn novalm::KvStore) -> std::result::Result<T, novalm::Error>,
+    ) -> Result<T> {
+        let id = self.1[i];
+        Ok(f(&mut self.0.view(id))?)
+    }
+}
+
+fn mib(bytes: usize) -> f64 {
+    bytes as f64 / 1048576.0
+}
+
+fn kv_bench(file: &Path) -> Result<()> {
+    let model = Model::new(WeightsFile::open(file)?)?;
+    let tokenizer = Tokenizer::from_json(model.weights().tokenizer()?)?;
+    let c = &model.config;
+    let per_token = c.kv_per_token() * 4; // f32 keys and values
+    let story = tokenizer.encode(&STORY.repeat(4));
+    const BLOCK: usize = 16;
+    const MAX_CONTEXT: usize = 256;
+    println!(
+        "{}: {} layers x {} KV heads x {} = {} values a token: {:.1} KiB of f32 keys and values; blocks of {BLOCK} tokens",
+        file.display(),
+        c.layers,
+        c.kv_heads,
+        c.head_dim,
+        c.kv_per_token(),
+        per_token as f64 / 1024.0
+    );
+
+    // 1. Twelve requests of different lengths, served together; a contiguous cache reserves the longest context
+    // allowed for each, since how long a request will run is not known when it starts
+    let requests: Vec<Request> = (0..12)
+        .map(|i| Request {
+            prompt: story[i * 7..i * 7 + 4 + (i * 37) % 61].to_vec(),
+            out: 8 + (i * 53) % 89,
+        })
+        .collect();
+    let tokens: usize = requests.iter().map(|r| r.prompt.len() + r.out).sum();
+    let t0 = Instant::now();
+    let mut flat: Vec<KvCache> = requests.iter().map(|_| KvCache::new(c, MAX_CONTEXT)).collect();
+    let a = serve(&model, &requests, &mut flat)?;
+    let flat_secs = t0.elapsed().as_secs_f64();
+    let flat_bytes: usize = flat.iter().map(KvCache::bytes).sum();
+
+    let t0 = Instant::now();
+    let mut pool = BlockPool::new(c, requests.len() * MAX_CONTEXT / BLOCK, BLOCK);
+    let seqs: Vec<SeqId> = requests.iter().map(|_| pool.new_sequence()).collect();
+    let mut paged = (pool, seqs);
+    let b = serve(&model, &requests, &mut paged)?;
+    let paged_secs = t0.elapsed().as_secs_f64();
+    let peak = paged.0.stats().peak_blocks_in_use * paged.0.block_bytes();
+    if a != b {
+        return Err("the paged cache's tokens differ from the contiguous cache's".into());
+    }
+    println!(
+        "\n1. {} requests, {tokens} tokens in all (prompts 4-64, outputs 8-96), at most {MAX_CONTEXT} tokens each",
+        requests.len()
+    );
+    println!(
+        "   contiguous, {MAX_CONTEXT} reserved each: {:>7.1} MiB, {:.1} tokens/s",
+        mib(flat_bytes),
+        tokens as f64 / flat_secs
+    );
+    println!(
+        "   paged, at the peak:            {:>7.1} MiB, {:.1} tokens/s",
+        mib(peak),
+        tokens as f64 / paged_secs
+    );
+    println!(
+        "   the tokens themselves:         {:>7.1} MiB; the same tokens from both caches",
+        mib(tokens * per_token)
+    );
+
+    // 2. One long prompt, eight continuations (the samples of one request): without sharing each holds, and computes,
+    // the prompt; forked, the prompt is computed and held once
+    let prompt = story[..200].to_vec();
+    let (samples, out) = (8, 24);
+    let t0 = Instant::now();
+    let mut flat_runs = Vec::new();
+    let mut flat_bytes = 0;
+    for s in 0..samples {
+        let mut cache = KvCache::new(c, prompt.len() + out);
+        let logits = model.prefill(&prompt, &mut cache)?.pop().unwrap();
+        let mut toks = vec![nth_best(&logits, s)];
+        while toks.len() < out {
+            let l = model.forward(*toks.last().unwrap(), &mut cache)?;
+            toks.push(argmax(&l) as u32);
+        }
+        flat_bytes += cache.bytes();
+        flat_runs.push(toks);
+    }
+    let flat_secs = t0.elapsed().as_secs_f64();
+
+    let t0 = Instant::now();
+    let mut pool = BlockPool::new(c, 128, BLOCK);
+    let root = pool.new_sequence();
+    let logits = model.prefill(&prompt, &mut pool.view(root))?.pop().unwrap();
+    let seqs: Vec<SeqId> = (0..samples).map(|_| pool.fork(root)).collect();
+    pool.free_sequence(root);
+    let mut paged_runs = Vec::new();
+    for (s, &seq) in seqs.iter().enumerate() {
+        let mut toks = vec![nth_best(&logits, s)];
+        while toks.len() < out {
+            let l = model.forward(*toks.last().unwrap(), &mut pool.view(seq))?;
+            toks.push(argmax(&l) as u32);
+        }
+        paged_runs.push(toks);
+    }
+    let paged_secs = t0.elapsed().as_secs_f64();
+    if flat_runs != paged_runs {
+        return Err("the forked sequences' tokens differ from the contiguous runs'".into());
+    }
+    let stats = pool.stats();
+    println!(
+        "\n2. one prompt of {} tokens, {samples} continuations of {out} tokens",
+        prompt.len()
+    );
+    println!(
+        "   contiguous, a cache each:      {:>7.1} MiB, {:.2} s (the prompt computed {samples} times)",
+        mib(flat_bytes),
+        flat_secs
+    );
+    println!(
+        "   paged, forked from one:        {:>7.1} MiB, {:.2} s (the prompt computed once; {} blocks copied on write)",
+        mib(stats.peak_blocks_in_use * pool.block_bytes()),
+        paged_secs,
+        stats.copies
+    );
+    println!("   the same tokens from both");
+    Ok(())
+}
+
+// The token with the n-th largest logit (0: the most likely)
+fn nth_best(logits: &[f32], n: usize) -> u32 {
+    let mut order: Vec<usize> = (0..logits.len()).collect();
+    order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+    order[n] as u32
 }

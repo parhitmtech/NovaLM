@@ -9,16 +9,21 @@
 //! - [`tokenizer`] is byte-level BPE from a model's tokenizer.json;
 //! - [`model`] is the Llama forward pass (RoPE, RMSNorm, grouped-query attention, SwiGLU) on a mapped weights file.
 //!
+//! L3, the KV cache: [`kv`], contiguous ([`KvCache`]) or paged ([`BlockPool`]: blocks, block tables, sequences that
+//! share a prompt's blocks and copy a shared block on their first write to it).
+//!
 //! No dependencies: NovaLM is compiled into Nova's runtime, as NovaDB is, so using it downloads nothing.
 
 pub mod json;
+pub mod kv;
 mod map;
 pub mod model;
 pub mod safetensors;
 pub mod tokenizer;
 pub mod weights;
 
-pub use model::{Config, KvCache, Model};
+pub use kv::{BlockPool, KvCache, KvStore, SeqId};
+pub use model::{Config, Model};
 pub use tokenizer::Tokenizer;
 pub use weights::{Dtype, TensorRef, WeightsFile};
 
@@ -30,6 +35,8 @@ pub enum Error {
     Io(String),
     /// A file that is not what it should be (not safetensors, not a weights file, damaged): what is wrong with it
     Format(String),
+    /// The KV cache has no room for another token: what it holds
+    CacheFull(String),
 }
 
 impl Error {
@@ -43,6 +50,7 @@ impl fmt::Display for Error {
         match self {
             Error::Io(why) => write!(f, "{why}"),
             Error::Format(why) => write!(f, "{why}"),
+            Error::CacheFull(why) => write!(f, "the KV cache is full: {why}"),
         }
     }
 }
