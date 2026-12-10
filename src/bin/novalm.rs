@@ -13,7 +13,7 @@
 //!   novalm logits smollm2-135m.nvw 5 17 9                            the logits after each token, one line each
 //!   novalm gpu-check smollm2-135m.nvw KERNELS [--tokens N]         the forward pass on a GPU (Nova's kernels, compiled
 //!                                                                    by Triton into KERNELS) against the CPU's, and how fast
-//!   novalm tiny tiny.nvw [seed]                                      a tiny random model, for tests
+//!   novalm tiny tiny.nvw [seed [--bf16]]                             a tiny random model, for tests (bf16: stored so)
 //!
 //! fetch uses curl (NovaLM has no dependencies, so no TLS of its own); a gated model needs HF_TOKEN set.
 
@@ -46,6 +46,7 @@ fn main() {
         ["serve-bench", file, budget] => serve_bench(Path::new(file), budget),
         ["rollout-bench", file] => rollout_bench(Path::new(file)),
         ["tiny", out] => novalm::tiny::write(Path::new(out), 1).map_err(Into::into),
+        ["tiny", out, seed, "--bf16"] => seed.parse().map_err(Into::into).and_then(|s| novalm::tiny::write_as(Path::new(out), s, true).map_err(Into::into)),
         ["tiny", out, seed] => seed.parse().map_err(Into::into).and_then(|s| novalm::tiny::write(Path::new(out), s).map_err(Into::into)),
         ["dump", file, dir] => dump(Path::new(file), Path::new(dir)),
         ["gpu-check", file, kernels] => gpu_check(Path::new(file), Path::new(kernels), 64),
@@ -54,7 +55,7 @@ fn main() {
         ["generate", file, prompt] => generate(Path::new(file), prompt, 64),
         ["generate", file, prompt, "--tokens", n] => n.parse().map_err(Into::into).and_then(|n| generate(Path::new(file), prompt, n)),
         _ => Err(
-            "usage: novalm fetch REPO DIR | convert DIR OUT.nvw [--f32] | info FILE.nvw | verify FILE.nvw [DIR] | generate FILE.nvw PROMPT [--tokens N] | kv-bench FILE.nvw | plan FILE.nvw BUDGET | serve-bench FILE.nvw BUDGET | rollout-bench FILE.nvw | dump FILE.nvw DIR | gpu-check FILE.nvw KERNELS [--tokens N] | logits FILE.nvw TOKEN... | tiny OUT.nvw [SEED]".into(),
+            "usage: novalm fetch REPO DIR | convert DIR OUT.nvw [--f32] | info FILE.nvw | verify FILE.nvw [DIR] | generate FILE.nvw PROMPT [--tokens N] | kv-bench FILE.nvw | plan FILE.nvw BUDGET | serve-bench FILE.nvw BUDGET | rollout-bench FILE.nvw | dump FILE.nvw DIR | gpu-check FILE.nvw KERNELS [--tokens N] | logits FILE.nvw TOKEN... | tiny OUT.nvw [SEED [--bf16]]".into(),
         ),
     };
     if let Err(e) = result {
@@ -453,11 +454,35 @@ fn gpu_check(file: &Path, kernels: &Path, n: usize) -> Result<()> {
     let model = Model::new(WeightsFile::open(file)?)?;
     let tokenizer = Tokenizer::from_json(model.weights().tokenizer()?)?;
     let prompt = tokenizer.encode("The lighthouse keeper climbed the stairs every evening, and");
+    // f32 matrices; then, for a model stored in bf16, bf16 matrices too (the same values, half the bytes)
+    let stored_bf16 = model
+        .weights()
+        .entries()
+        .iter()
+        .any(|e| e.name == "model.embed_tokens.weight" && e.dtype == Dtype::BF16);
+    gpu_check_one(&model, &tokenizer, &prompt, file, kernels, n, false)?;
+    if stored_bf16 {
+        gpu_check_one(&model, &tokenizer, &prompt, file, kernels, n, true)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn gpu_check_one(
+    model: &Model,
+    tokenizer: &Tokenizer,
+    prompt: &[u32],
+    file: &Path,
+    kernels: &Path,
+    n: usize,
+    bf16: bool,
+) -> Result<()> {
     let t0 = Instant::now();
-    let mut gpu = novalm::gpu::GpuModel::new(&model, kernels, prompt.len() + n)?;
+    let mut gpu = novalm::gpu::GpuModel::new(model, kernels, prompt.len() + n, bf16)?;
     println!(
-        "{}: weights on the GPU in {:.2} s",
+        "{}, {} matrices: weights on the GPU in {:.2} s",
         file.display(),
+        if bf16 { "bf16" } else { "f32" },
         t0.elapsed().as_secs_f64()
     );
 
@@ -499,7 +524,7 @@ fn gpu_check(file: &Path, kernels: &Path, n: usize) -> Result<()> {
         gpu.reset()?;
         let launches = gpu.gpu.launches;
         let t = Instant::now();
-        for &p in &prompt {
+        for &p in prompt {
             gpu.step(Some(p))?;
         }
         let mut tokens = vec![gpu.next()?];

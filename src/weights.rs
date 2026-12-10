@@ -77,6 +77,16 @@ impl Dtype {
     }
 }
 
+/// An f32 rounded to the nearest bf16 (ties to even), as PyTorch rounds: its upper 16 bits after rounding (a NaN
+/// stays a NaN)
+pub fn f32_to_bf16(x: f32) -> u16 {
+    if x.is_nan() {
+        return 0x7FC0;
+    }
+    let bits = x.to_bits();
+    (bits.wrapping_add(0x7FFF + ((bits >> 16) & 1)) >> 16) as u16
+}
+
 /// bfloat16 to f32: the top 16 bits of an f32, exactly
 pub fn bf16_to_f32(bits: u16) -> f32 {
     f32::from_bits((bits as u32) << 16)
@@ -489,6 +499,19 @@ pub fn convert<'a>(
 mod tests {
     use super::*;
     use crate::safetensors::encode;
+
+    #[test]
+    fn f32_to_bf16_rounds_to_nearest_even_and_keeps_bf16_values() {
+        // every bf16 value comes back exactly (the GPU's bf16 matrices of a bf16 model are the CPU's)
+        for bits in [0x0000u16, 0x8000, 0x3F80, 0xBF80, 0x7F7F, 0x0001, 0x4049, 0x7F80] {
+            assert_eq!(f32_to_bf16(bf16_to_f32(bits)), bits);
+        }
+        // halfway cases go to the even neighbour; others to the nearest
+        assert_eq!(f32_to_bf16(f32::from_bits(0x3F80_8000)), 0x3F80);
+        assert_eq!(f32_to_bf16(f32::from_bits(0x3F81_8000)), 0x3F82);
+        assert_eq!(f32_to_bf16(f32::from_bits(0x3F80_8001)), 0x3F81);
+        assert!(bf16_to_f32(f32_to_bf16(f32::NAN)).is_nan());
+    }
 
     struct Temp(PathBuf);
 

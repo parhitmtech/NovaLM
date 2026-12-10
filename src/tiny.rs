@@ -70,6 +70,12 @@ fn tokenizer() -> (String, usize) {
 
 /// Writes the tiny model, drawn from seed, to a weights file at path
 pub fn write(path: &Path, seed: u64) -> Result<(), Error> {
+    write_as(path, seed, false)
+}
+
+/// The same, its tensors stored as bf16 when `bf16` (each f32 rounded to the nearest), as a real model's are: for the
+/// GPU's bf16 path, which then reads exactly the weights the CPU does
+pub fn write_as(path: &Path, seed: u64, bf16: bool) -> Result<(), Error> {
     let (tok, vocab) = tokenizer();
     let head_dim = HIDDEN / HEADS;
     let config = format!(
@@ -88,7 +94,7 @@ pub fn write(path: &Path, seed: u64) -> Result<(), Error> {
     let mut tensor = |name: String, shape: Vec<usize>, norm: bool| {
         let n: usize = shape.iter().product();
         let scale = 1.7 / (*shape.last().unwrap() as f32).sqrt();
-        let bytes: Vec<u8> = (0..n)
+        let values: Vec<f32> = (0..n)
             .map(|_| {
                 if norm {
                     1.0 + rng.uniform(0.1)
@@ -96,9 +102,14 @@ pub fn write(path: &Path, seed: u64) -> Result<(), Error> {
                     rng.uniform(scale)
                 }
             })
-            .flat_map(|x: f32| x.to_le_bytes())
             .collect();
-        owned.push((name, Dtype::F32, shape, bytes));
+        let (dtype, bytes): (Dtype, Vec<u8>) = if bf16 {
+            let b = values.iter().flat_map(|&x| weights::f32_to_bf16(x).to_le_bytes());
+            (Dtype::BF16, b.collect())
+        } else {
+            (Dtype::F32, values.iter().flat_map(|x| x.to_le_bytes()).collect())
+        };
+        owned.push((name, dtype, shape, bytes));
     };
     let (kv, h) = (KV_HEADS * head_dim, HIDDEN);
     tensor("model.embed_tokens.weight".into(), vec![vocab, h], false);

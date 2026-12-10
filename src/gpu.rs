@@ -392,7 +392,7 @@ impl Gpu {
 }
 
 /// The kernels the forward pass launches, as compiled from NovaComp's examples/kernels/llama.nova
-pub const KERNELS: [&str; 13] = [
+pub const KERNELS: [&str; 19] = [
     "embed",
     "norm_matvec",
     "rmsnorm",
@@ -406,6 +406,12 @@ pub const KERNELS: [&str; 13] = [
     "argmax_blocks",
     "argmax_final",
     "advance",
+    "embed_bf16",
+    "norm_matvec_bf16",
+    "matvec_bf16",
+    "matvec_head_bf16",
+    "matvec_add_bf16",
+    "swiglu_matvec_add_bf16",
 ];
 
 fn cdiv(a: usize, b: usize) -> u32 {
@@ -452,11 +458,15 @@ pub struct GpuModel {
     scratch: std::collections::HashMap<&'static str, Buffer>,
     pos: usize,           // the host's count of the steps taken, for the cache's capacity
     graph: Option<Graph>, // a step's launches, recorded once (GpuModel::capture)
+    bf16: bool,           // the matrices in bf16, read by the *_bf16 kernels
 }
 
 impl GpuModel {
-    /// The model's weights copied to the GPU as f32, q/k/v and gate/up joined, and a cache of `capacity` positions
-    pub fn new(model: &Model, kernels: &Path, capacity: usize) -> Result<GpuModel, Error> {
+    /// The model's weights copied to the GPU, q/k/v and gate/up joined, and a cache of `capacity` positions. The
+    /// matrices (the projections and the embedding table) are f32, or bf16 when `bf16`: half the bytes each step
+    /// reads, through llama.nova's `*_bf16` kernels. A model stored in bf16 then keeps exactly its values; an f32 one
+    /// is rounded to the nearest bf16. The norms' weights, the activations and the KV cache stay f32.
+    pub fn new(model: &Model, kernels: &Path, capacity: usize, bf16: bool) -> Result<GpuModel, Error> {
         let gpu = Gpu::open(kernels, &KERNELS)?;
         let c = model.config.clone();
         let w = model.weights();
@@ -467,32 +477,43 @@ impl GpuModel {
             Ok((0..t.len()).map(|i| t.get(i)).collect())
         };
         let mut weights = std::collections::HashMap::new();
-        let mut one = |name: String, values: Vec<f32>| -> Result<(), Error> {
-            weights.insert(name, gpu.upload(&values)?);
+        // A norm's weights, always f32; a matrix, f32 or bf16
+        let mut one = |name: String, values: Vec<f32>, matrix: bool| -> Result<(), Error> {
+            let buffer = if matrix && bf16 {
+                let bits: Vec<u16> = values.iter().map(|&x| crate::weights::f32_to_bf16(x)).collect();
+                gpu.upload(&bits)?
+            } else {
+                gpu.upload(&values)?
+            };
+            weights.insert(name, buffer);
             Ok(())
         };
-        one("model.embed_tokens.weight".into(), read("model.embed_tokens.weight")?)?;
-        one("model.norm.weight".into(), read("model.norm.weight")?)?;
+        one(
+            "model.embed_tokens.weight".into(),
+            read("model.embed_tokens.weight")?,
+            true,
+        )?;
+        one("model.norm.weight".into(), read("model.norm.weight")?, false)?;
         if !c.tied {
-            one("lm_head.weight".into(), read("lm_head.weight")?)?;
+            one("lm_head.weight".into(), read("lm_head.weight")?, true)?;
         }
         for l in 0..c.layers {
             let p = |s: &str| format!("model.layers.{l}.{s}");
-            for s in [
-                "input_layernorm.weight",
-                "post_attention_layernorm.weight",
-                "self_attn.o_proj.weight",
-                "mlp.down_proj.weight",
+            for (s, matrix) in [
+                ("input_layernorm.weight", false),
+                ("post_attention_layernorm.weight", false),
+                ("self_attn.o_proj.weight", true),
+                ("mlp.down_proj.weight", true),
             ] {
-                one(p(s), read(&p(s))?)?;
+                one(p(s), read(&p(s))?, matrix)?;
             }
             let mut qkv = read(&p("self_attn.q_proj.weight"))?;
             qkv.extend(read(&p("self_attn.k_proj.weight"))?);
             qkv.extend(read(&p("self_attn.v_proj.weight"))?);
-            one(p("qkv"), qkv)?;
+            one(p("qkv"), qkv, true)?;
             let mut gu = read(&p("mlp.gate_proj.weight"))?;
             gu.extend(read(&p("mlp.up_proj.weight"))?);
-            one(p("gate_up"), gu)?;
+            one(p("gate_up"), gu, true)?;
         }
         let kv_dim = c.kv_heads * c.head_dim;
         let max_blocks = capacity.div_ceil(16);
@@ -535,6 +556,7 @@ impl GpuModel {
             scratch,
             pos: 0,
             graph: None,
+            bf16,
         })
     }
 
@@ -601,13 +623,16 @@ impl GpuModel {
         let (q_rows, gu_rows) = ((c.heads + 2 * c.kv_heads) * hd, 2 * c.intermediate);
         let eps = Arg::F32(c.eps);
         let i = |n: usize| Arg::I32(n as i32);
+        // The kernels that read a matrix: each one's bf16 version when the matrices are bf16
+        let bf16 = self.bf16;
+        let k = |name: &str| -> String { if bf16 { format!("{name}_bf16") } else { name.to_string() } };
         let args = [
             self.w("model.embed_tokens.weight")?,
             self.s("token"),
             self.s("x"),
             i(c.hidden),
         ];
-        self.gpu.launch("embed", (cdiv(c.hidden, 64), 1, 1), &args)?;
+        self.gpu.launch(&k("embed"), (cdiv(c.hidden, 64), 1, 1), &args)?;
         let q = self.s("qkv"); // q's heads, then k's and v's: rope_store and attend_split find theirs by head
         let (cos, sin, state) = (Arg::Ptr(self.cos.ptr), Arg::Ptr(self.sin.ptr), Arg::Ptr(self.state.ptr));
         let (table, len) = (Arg::Ptr(self.table.ptr), at(&self.state, 4));
@@ -623,7 +648,7 @@ impl GpuModel {
                 i(c.hidden),
                 eps,
             ];
-            self.gpu.launch("norm_matvec", (cdiv(q_rows, ROWS), 1, 1), &args)?;
+            self.gpu.launch(&k("norm_matvec"), (cdiv(q_rows, ROWS), 1, 1), &args)?;
             let args = [
                 q,
                 cos,
@@ -676,7 +701,7 @@ impl GpuModel {
                 i(c.hidden),
                 i(c.heads * hd),
             ];
-            self.gpu.launch("matvec_add", (cdiv(c.hidden, ROWS), 1, 1), &args)?;
+            self.gpu.launch(&k("matvec_add"), (cdiv(c.hidden, ROWS), 1, 1), &args)?;
             let args = [
                 self.s("x"),
                 self.w(&p("post_attention_layernorm.weight"))?,
@@ -692,7 +717,7 @@ impl GpuModel {
                 i(gu_rows),
                 i(c.hidden),
             ];
-            self.gpu.launch("matvec", (cdiv(gu_rows, ROWS), 1, 1), &args)?;
+            self.gpu.launch(&k("matvec"), (cdiv(gu_rows, ROWS), 1, 1), &args)?;
             let args = [
                 self.w(&p("mlp.down_proj.weight"))?,
                 self.s("gu"),
@@ -701,7 +726,7 @@ impl GpuModel {
                 i(c.intermediate),
             ];
             self.gpu
-                .launch("swiglu_matvec_add", (cdiv(c.hidden, ROWS), 1, 1), &args)?;
+                .launch(&k("swiglu_matvec_add"), (cdiv(c.hidden, ROWS), 1, 1), &args)?;
         }
         let head = if c.tied {
             "model.embed_tokens.weight"
@@ -718,7 +743,7 @@ impl GpuModel {
         self.gpu.launch("rmsnorm", (1, 1, 1), &args)?;
         let args = [self.w(head)?, self.s("xn"), self.s("logits"), i(c.vocab), i(c.hidden)];
         self.gpu
-            .launch("matvec_head", (cdiv(c.vocab, HEAD_ROWS), 1, 1), &args)?;
+            .launch(&k("matvec_head"), (cdiv(c.vocab, HEAD_ROWS), 1, 1), &args)?;
         // The next token in two stages: each block of 1024 logits in parallel, then the blocks
         let blocks = c.vocab.div_ceil(1024);
         let args = [self.s("logits"), self.s("best"), self.s("at"), i(c.vocab)];
