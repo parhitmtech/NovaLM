@@ -392,7 +392,7 @@ impl Gpu {
 }
 
 /// The kernels the forward pass launches, as compiled from NovaComp's examples/kernels/llama.nova
-pub const KERNELS: [&str; 13] = [
+pub const KERNELS: [&str; 14] = [
     "embed",
     "norm_matvec",
     "rmsnorm",
@@ -402,7 +402,8 @@ pub const KERNELS: [&str; 13] = [
     "swiglu_matvec_add",
     "rope",
     "kv_store",
-    "attend",
+    "attend_split",
+    "attend_combine",
     "argmax_blocks",
     "argmax_final",
     "advance",
@@ -417,6 +418,13 @@ fn cdiv(a: usize, b: usize) -> u32 {
 const ROWS: usize = 1;
 const HEAD_ROWS: usize = 8;
 
+/// Decode attention's parts (llama.nova's attend_split): up to 16 parts of the cache's capacity, each a multiple of
+/// the kernel's 16 positions a step. Returns (positions a part, parts).
+fn split_plan(capacity: usize) -> (usize, usize) {
+    let chunk = 16 * capacity.div_ceil(16).div_ceil(16);
+    (chunk, capacity.div_ceil(chunk))
+}
+
 /// The device pointer `bytes` into a buffer: a view, as the kernels take q, k and v inside one buffer
 fn at(b: &Buffer, bytes: usize) -> Arg {
     assert!(bytes <= b.bytes, "a view past a buffer's end");
@@ -424,8 +432,8 @@ fn at(b: &Buffer, bytes: usize) -> Arg {
 }
 
 /// A model on the GPU: its weights, its KV cache for one sequence, and the buffers of a step. Fused as llama.nova's
-/// kernels are, a layer is 8 launches: RMSNorm with the q/k/v projection (their weights joined into one matrix when
-/// loaded), RoPE on q's and k's heads together, the key and value into the pool, attention, the output projection
+/// kernels are, a layer is 9 launches: RMSNorm with the q/k/v projection (their weights joined into one matrix when
+/// loaded), RoPE on q's and k's heads together, the key and value into the pool, attention in parts along the sequence and their sum, the output projection
 /// added into the residual, RMSNorm once, gate/up (joined too), and SwiGLU's product into the down projection, added
 /// into the residual. Gate/up and the output layer read x normalized once: with one row (or 8) a program, every
 /// program recomputing the norm cost more than the extra launch. RoPE's angles and the lengths are tables on the device, indexed by position (a pointer offset),
@@ -442,7 +450,6 @@ pub struct GpuModel {
     cos: Buffer,   // [capacity, head_dim / 2]
     sin: Buffer,
     capacity: usize, // positions the cache holds
-    max_blocks: usize,
     scratch: std::collections::HashMap<&'static str, Buffer>,
     pos: usize,           // the host's count of the steps taken, for the cache's capacity
     graph: Option<Graph>, // a step's launches, recorded once (GpuModel::capture)
@@ -504,6 +511,9 @@ impl GpuModel {
             ("xn", c.hidden), // x normalized, the input of gate/up and the output layer
             ("qkv", (c.heads + 2 * c.kv_heads) * c.head_dim),
             ("att", c.heads * c.head_dim),
+            ("pm", c.heads * 16),                // attention's parts: each one's largest score,
+            ("pl", c.heads * 16),                // its sum of weights,
+            ("pacc", c.heads * 16 * c.head_dim), // and its weighted values
             ("gu", 2 * c.intermediate),
             ("logits", c.vocab),
             ("best", c.vocab.div_ceil(1024)), // each block of logits' largest value
@@ -523,7 +533,6 @@ impl GpuModel {
             config: c,
             weights,
             capacity,
-            max_blocks,
             scratch,
             pos: 0,
             graph: None,
@@ -628,15 +637,17 @@ impl GpuModel {
             )?;
             let args = [k, v, pool.0, pool.1, table, state, i(l), i(c.layers), i(kv_dim)];
             self.gpu.launch("kv_store", (cdiv(kv_dim, 64), 1, 1), &args)?;
+            let (chunk, parts) = split_plan(self.capacity);
             let args = [
                 q,
                 pool.0,
                 pool.1,
                 table,
                 len,
-                self.s("att"),
-                i(self.capacity), // the loop's bound: positions past the length are masked
-                i(self.max_blocks),
+                self.s("pm"),
+                self.s("pl"),
+                self.s("pacc"),
+                i(chunk),
                 i(l),
                 i(c.layers),
                 i(c.heads),
@@ -644,7 +655,17 @@ impl GpuModel {
                 i(hd),
                 Arg::F32(1.0 / (hd as f32).sqrt()),
             ];
-            self.gpu.launch("attend", (1, c.heads as u32, 1), &args)?;
+            self.gpu
+                .launch("attend_split", (parts as u32, c.heads as u32, 1), &args)?;
+            let args = [
+                self.s("pm"),
+                self.s("pl"),
+                self.s("pacc"),
+                self.s("att"),
+                i(parts),
+                i(hd),
+            ];
+            self.gpu.launch("attend_combine", (c.heads as u32, 1, 1), &args)?;
             let args = [
                 self.w(&p("self_attn.o_proj.weight"))?,
                 self.s("att"),
