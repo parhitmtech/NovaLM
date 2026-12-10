@@ -8,15 +8,17 @@
 //!   novalm kv-bench smollm2-135m.nvw                                 the paged KV cache against the contiguous one
 //!   novalm plan smollm2-135m.nvw 512MiB                              what a memory budget holds: blocks, tokens, sequences
 //!   novalm serve-bench smollm2-135m.nvw 300MiB                       serving within a budget: reserving, or preempting
+//!   novalm rollout-bench smollm2-135m.nvw                            RL rollouts and scoring: shared prompts, a prefix cache
 //!   novalm tiny tiny.nvw [seed]                                      a tiny random model, for tests
 //!
 //! fetch uses curl (NovaLM has no dependencies, so no TLS of its own); a gated model needs HF_TOKEN set.
 
 use novalm::json::Json;
 use novalm::model::argmax;
+use novalm::rollout::{self, log_softmax};
 use novalm::safetensors::SafeTensors;
 use novalm::weights::{self, Dtype, WeightsFile};
-use novalm::{BlockPool, Engine, KvCache, Model, Plan, Policy, SeqId, Tokenizer};
+use novalm::{BlockPool, Engine, KvCache, Model, Plan, Policy, PrefixCache, Sampling, SeqId, Tokenizer};
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
@@ -38,12 +40,13 @@ fn main() {
         ["kv-bench", file] => kv_bench(Path::new(file)),
         ["plan", file, budget] => plan(Path::new(file), budget),
         ["serve-bench", file, budget] => serve_bench(Path::new(file), budget),
+        ["rollout-bench", file] => rollout_bench(Path::new(file)),
         ["tiny", out] => novalm::tiny::write(Path::new(out), 1).map_err(Into::into),
         ["tiny", out, seed] => seed.parse().map_err(Into::into).and_then(|s| novalm::tiny::write(Path::new(out), s).map_err(Into::into)),
         ["generate", file, prompt] => generate(Path::new(file), prompt, 64),
         ["generate", file, prompt, "--tokens", n] => n.parse().map_err(Into::into).and_then(|n| generate(Path::new(file), prompt, n)),
         _ => Err(
-            "usage: novalm fetch REPO DIR | convert DIR OUT.nvw [--f32] | info FILE.nvw | verify FILE.nvw [DIR] | generate FILE.nvw PROMPT [--tokens N] | kv-bench FILE.nvw | plan FILE.nvw BUDGET | serve-bench FILE.nvw BUDGET | tiny OUT.nvw [SEED]".into(),
+            "usage: novalm fetch REPO DIR | convert DIR OUT.nvw [--f32] | info FILE.nvw | verify FILE.nvw [DIR] | generate FILE.nvw PROMPT [--tokens N] | kv-bench FILE.nvw | plan FILE.nvw BUDGET | serve-bench FILE.nvw BUDGET | rollout-bench FILE.nvw | tiny OUT.nvw [SEED]".into(),
         ),
     };
     if let Err(e) = result {
@@ -280,6 +283,122 @@ impl KvStoreHandle for (BlockPool, Vec<SeqId>) {
         let id = self.1[i];
         Ok(f(&mut self.0.view(id))?)
     }
+}
+
+// The training side of RL (L6), as a GRPO-style loop runs it: each step, a group of samples for each prompt (the
+// prompts share a system prompt), then every sample scored by the policy and by a frozen reference model, then an
+// update. Against the same work done plainly: each sample fed with its prompt from scratch, for sampling and for each
+// score. The update is not made (NovaLM does not train): the policy's prefix cache is invalidated as an update would.
+fn rollout_bench(file: &Path) -> Result<()> {
+    let policy = Model::new(WeightsFile::open(file)?)?;
+    let reference = Model::new(WeightsFile::open(file)?)?; // frozen: the same weights, its own cache
+    let tokenizer = Tokenizer::from_json(policy.weights().tokenizer()?)?;
+    let c = &policy.config;
+    let system = tokenizer.encode(&STORY[..300]);
+    let questions = [
+        "Who kept the light?",
+        "How long had she lived there?",
+        "What did she climb?",
+        "Why?",
+    ];
+    let prompts: Vec<Vec<u32>> = questions
+        .iter()
+        .map(|q| [system.clone(), tokenizer.encode(&format!(" Question: {q} Answer:"))].concat())
+        .collect();
+    let (steps, n, max_tokens) = (2, 4, 16);
+    const BLOCK: usize = 16;
+    println!(
+        "{}: {steps} steps x {} prompts (a {}-token system prompt, then a question; {}-{} tokens) x {n} samples of up to {max_tokens} tokens; each sample scored by the policy and by a reference model",
+        file.display(),
+        prompts.len(),
+        system.len(),
+        prompts.iter().map(Vec::len).min().unwrap(),
+        prompts.iter().map(Vec::len).max().unwrap()
+    );
+
+    // Shared: one pool per model, a prefix cache each
+    let t0 = Instant::now();
+    let (mut ppool, mut rpool) = (BlockPool::new(c, 256, BLOCK), BlockPool::new(c, 256, BLOCK));
+    let (mut pcache, mut rcache) = (PrefixCache::new(), PrefixCache::new());
+    let mut fed = 0; // the samples' own tokens; the prompts' are the caches' count
+    let mut all = Vec::new();
+    for step in 0..steps {
+        // The system prompt cached by itself, so every question after it feeds only its own tokens
+        pcache.prompt(&policy, &mut ppool, &system)?;
+        rcache.prompt(&reference, &mut rpool, &system)?;
+        for (i, prompt) in prompts.iter().enumerate() {
+            let sampling = Sampling {
+                temperature: 0.8,
+                seed: (step * 100 + i) as u64,
+            };
+            let group = rollout::rollout(&policy, &mut ppool, &mut pcache, prompt, n, max_tokens, sampling)?;
+            fed += group.fed - group.prompt_fed;
+            let tokens: Vec<Vec<u32>> = group.samples.iter().map(|s| s.tokens.clone()).collect();
+            let before = (pcache.misses, pcache.partial);
+            let scored = rollout::score(&policy, &mut ppool, &mut pcache, prompt, &tokens)?;
+            assert_eq!(
+                (pcache.misses, pcache.partial),
+                before,
+                "the prompt was cached by its rollout"
+            );
+            let reference_scored = rollout::score(&reference, &mut rpool, &mut rcache, prompt, &tokens)?;
+            for ((s, a), b) in group.samples.iter().zip(&scored).zip(&reference_scored) {
+                if &s.logprobs != a || &s.logprobs != b {
+                    return Err("the sampler's log-probabilities differ from the trainer's".into());
+                }
+            }
+            fed += tokens.iter().map(|t| 2 * (t.len() - 1)).sum::<usize>();
+            all.push(tokens);
+        }
+        pcache.invalidate(&mut ppool); // the update: the policy's keys and values are stale
+    }
+    fed += pcache.fed + rcache.fed;
+    let shared_secs = t0.elapsed().as_secs_f64();
+    let shared_peak = (ppool.stats().peak_blocks_in_use + rpool.stats().peak_blocks_in_use) * ppool.block_bytes();
+
+    // Plain: every sample fed with its prompt, three times (sampled, scored by each model)
+    let t0 = Instant::now();
+    let mut plain_fed = 0;
+    let mut plain_peak = 0;
+    for (k, tokens) in all.iter().enumerate() {
+        let prompt = &prompts[k % prompts.len()];
+        let mut group_bytes = 0;
+        for t in tokens {
+            for model in [&policy, &policy, &reference] {
+                let mut cache = KvCache::new(c, prompt.len() + t.len());
+                let mut logits = model.prefill(prompt, &mut cache)?.pop().unwrap();
+                let mut lp = 0.0;
+                for (j, &tok) in t.iter().enumerate() {
+                    lp += log_softmax(&logits)[tok as usize];
+                    if j + 1 < t.len() {
+                        logits = model.forward(tok, &mut cache)?;
+                    }
+                }
+                std::hint::black_box(lp);
+                plain_fed += prompt.len() + t.len() - 1;
+                group_bytes = group_bytes.max(cache.bytes());
+            }
+        }
+        plain_peak = plain_peak.max(group_bytes * tokens.len() * 2); // a group's samples at once, in two models
+    }
+    let plain_secs = t0.elapsed().as_secs_f64();
+
+    println!(
+        "   plain:  {plain_fed:>6} tokens fed, {plain_secs:>6.1} s, {:>6.1} MiB of keys and values for a group in both models",
+        mib(plain_peak)
+    );
+    println!(
+        "   shared: {fed:>6} tokens fed, {shared_secs:>6.1} s, {:>6.1} MiB at the peak (both pools); {:.1}x fewer tokens, {:.1}x faster",
+        mib(shared_peak),
+        plain_fed as f64 / fed as f64,
+        plain_secs / shared_secs
+    );
+    println!(
+        "   prefix caches: policy {} fed whole, {} from the system prompt, {} found (invalidated each step); reference {} whole, {} from the system prompt, {} found",
+        pcache.misses, pcache.partial, pcache.hits, rcache.misses, rcache.partial, rcache.hits
+    );
+    println!("   the sampler's log-probabilities equal both scorers' exactly");
+    Ok(())
 }
 
 fn mib(bytes: usize) -> f64 {

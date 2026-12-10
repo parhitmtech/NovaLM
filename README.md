@@ -166,6 +166,38 @@ a 1 GiB budget holds 17456 tokens of keys and values
 `lm_embed` is a decoder's mean hidden state, a simple embedding: it tells a few passages on different subjects apart,
 and is not a trained retrieval model.
 
+## L6: rollouts for training
+
+`src/rollout.rs`: the KV cache on the training side of reinforcement learning from a model's own samples (PPO,
+GRPO). A training step samples a group per prompt, then scores every sample under the policy and under a frozen
+reference model.
+
+- **A group shares its prompt.** The prompt is fed once; each sample is a fork of it (L3's copy-on-write).
+- **Waves.** A group that does not fit runs in waves of as many samples as fit at their worst case, keeping the
+  prompt. Each sample has its own random stream, so a smaller pool changes the time, not the samples (tested).
+- **The trainer's log-probabilities.** Each sampled token carries its log-probability under the model (temperature
+  1, f64), whatever temperature drew it. `score` computes the same for given samples, teacher-forced through the
+  same cache, and the two agree exactly (tested against a fresh contiguous cache too). The sampler and the trainer
+  disagree by nothing, where an RL setup that samples with a separate engine has to correct for the gap.
+- **A prefix cache tied to the weights.** `PrefixCache` keeps fed prompts, finds a prompt whole or extends the
+  longest cached prompt it begins with, and evicts least recently used entries when the pool needs blocks. After an
+  update `invalidate` drops the policy's entries (their keys and values are of the old weights). The reference
+  model's never change, so its cache lasts the run.
+
+`novalm rollout-bench smollm2-135m.nvw`: 2 steps x 4 prompts (a 62-token system prompt, then a question) x 4
+samples of up to 16 tokens, each scored by the policy and the reference. The comparison feeds every sample with its
+prompt from scratch, for sampling and for each score. The update itself is not made (NovaLM has no backward pass);
+the policy's cache is invalidated as an update would.
+
+| | Tokens fed | Time | Keys and values |
+| --- | ---: | ---: | ---: |
+| Plain | 8,232 | 277.9 s | 31.3 MiB for a group in both models |
+| Shared prompts, prefix caches | **1,731** | **60.7 s** | **23.9 MiB** at the peak, both pools |
+
+4.8x fewer tokens and 4.6x faster, with the sampler's log-probabilities equal to both scorers'. The policy's cache fed
+the system prompt once per step and each question's rest. The reference's fed it once for the run, and found every
+prompt again in the second step.
+
 ## Later
 
 int8 and int4 weights (grouped), an int8 KV cache, kernels on GPU (SOL), longer contexts (sliding windows), and the

@@ -99,6 +99,21 @@ A C interface (`nvlm_open`, `nvlm_generate`, `nvlm_tokenize`, ...) and `lm_*` bu
 as a submodule of NovaComp, built by cargo into the runtime. A RAG example: embed and store passages in NovaDB,
 retrieve, and generate with NovaLM.
 
+### 4.6 Rollouts for training (L6)
+
+Reinforcement learning from a model's own samples (PPO, GRPO) generates a group of samples per prompt, then needs
+each sample's log-probabilities under the policy being trained and under a frozen reference model. The KV cache's
+work there differs from serving's:
+- a group's samples share their prompt, fed once and forked;
+- groups that do not fit run in waves, each sample on its own random stream, so a budget changes the time and not
+  the samples;
+- the sampler records log-probabilities as the trainer computes them, and the trainer's scoring, teacher-forced
+  through the same cache, agrees exactly;
+- a prefix cache keeps prompts across steps, tied to the weights: the policy's is invalidated by each update, and the
+  reference model's lasts the run.
+
+The gradient step itself is not NovaLM's (it has no backward pass); the cache is what it shares with inference.
+
 ## 5. Milestones
 
 | | What | Tested by |
@@ -108,6 +123,7 @@ retrieve, and generate with NovaLM.
 | **L3** | Paged KV cache, prefix sharing, copy-on-write | Same tokens as the contiguous cache; memory held and throughput |
 | **L4** | KV budgets: blocks from `@memory`, admission and preemption | Golden diagnostics; a workload that fits by construction |
 | **L5** | C interface, `lm_*` built-ins in Nova, a RAG example with NovaDB | Golden tests in NovaComp |
+| **L6** | Rollouts for training: shared prompts, waves, log-probabilities, a prefix cache tied to the weights | Sampler's log-probabilities equal to the trainer's; samples independent of waves; tokens fed and time against plain |
 
 Later: int8 and int4 weights (grouped), an int8 KV cache, kernels on GPU (SOL), longer contexts (sliding windows).
 
@@ -119,6 +135,7 @@ Later: int8 and int4 weights (grouped), an int8 KV cache, kernels on GPU (SOL), 
 | SGLang, RadixAttention | Prefix sharing through a radix tree of cached prefixes | Beyond L3's fork-based sharing |
 | llama.cpp, GGUF | One-file, mmap-able weights, quantized; CPU inference | L1's closest relative; GGUF stores metadata as key-value pairs |
 | safetensors | A JSON header and raw tensors, zero-copy where aligned | L1's input format |
+| OpenRLHF, verl, TRL (with vLLM or SGLang for generation) | RL training with an inference engine for rollouts, weights synced to it after each update | L6's setting; here the engine and the trainer's scoring share one cache and agree exactly |
 | FlashAttention, FlashDecoding | Attention kernels that never materialize the score matrix | Later, on GPU |
 
 What is Nova's own: the cache's size and the admission decisions come from a compile-time budget, in the same

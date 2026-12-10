@@ -12,6 +12,11 @@
 //! L3, the KV cache: [`kv`], contiguous ([`KvCache`]) or paged ([`BlockPool`]: blocks, block tables, sequences that
 //! share a prompt's blocks and copy a shared block on their first write to it).
 //!
+//! L4, serving within a memory budget: [`serve`]. L5, the C interface: [`ffi`].
+//!
+//! L6, rollouts for training: [`rollout`], a group of samples per prompt sharing its blocks, their log-probabilities
+//! as the trainer computes them, and a prefix cache across training steps tied to the weights' version.
+//!
 //! No dependencies: NovaLM is compiled into Nova's runtime, as NovaDB is, so using it downloads nothing.
 
 pub mod ffi;
@@ -19,6 +24,7 @@ pub mod json;
 pub mod kv;
 mod map;
 pub mod model;
+pub mod rollout;
 pub mod safetensors;
 pub mod serve;
 pub mod tiny;
@@ -27,6 +33,7 @@ pub mod weights;
 
 pub use kv::{BlockPool, KvCache, KvStore, SeqId};
 pub use model::{Config, Model};
+pub use rollout::{PrefixCache, Sampling};
 pub use serve::{Engine, Plan, Policy, Request};
 pub use tokenizer::Tokenizer;
 pub use weights::{Dtype, TensorRef, WeightsFile};
