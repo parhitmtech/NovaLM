@@ -402,15 +402,47 @@ struct Active {
     next: Option<u32>, // the token it chose last step, to feed next
 }
 
-/// Called after each step for each running sequence: (the GPU, its request, its position, its slot)
-pub type StepCheck<'a> = dyn FnMut(&GpuBatch, usize, usize, usize) -> Result<(), Error> + 'a;
+/// What `serve` drives: the GPU, or in tests a stand-in on the CPU
+pub trait Batcher {
+    /// (positions a sequence may reach, blocks in the pool, sequences a step may take)
+    fn limits(&self) -> (usize, usize, usize);
+    /// The slots' blocks and positions, after sequences join or leave (their order is the batch's)
+    fn set_slots(&mut self, slots: &[Slot]) -> Result<(), Error>;
+    /// One step for the first tokens.len() slots: each slot's token fed, its next token returned
+    fn step(&mut self, tokens: &[u32]) -> Result<Vec<u32>, Error>;
+    /// Everything launched, finished
+    fn finish(&mut self) -> Result<(), Error>;
+}
 
-/// Every request served to the end on `gpu`, its slots and blocks reused as requests finish. A request is admitted
-/// in submission order when a slot is free and its worst case fits in the free blocks (so nothing is ever
-/// preempted); each step feeds every running sequence one token. `check`, if given, is called after each step with
-/// (request, its position, the slot's index) to compare logits.
-pub fn serve(gpu: &mut GpuBatch, requests: &[Request], mut check: Option<&mut StepCheck>) -> Result<Served, Error> {
-    let mut free: Vec<i32> = (0..gpu.blocks as i32).rev().collect();
+impl Batcher for GpuBatch {
+    fn limits(&self) -> (usize, usize, usize) {
+        (self.capacity, self.blocks, self.admit.min(self.max_batch))
+    }
+    fn set_slots(&mut self, slots: &[Slot]) -> Result<(), Error> {
+        GpuBatch::set_slots(self, slots)
+    }
+    fn step(&mut self, tokens: &[u32]) -> Result<Vec<u32>, Error> {
+        GpuBatch::step(self, tokens)
+    }
+    fn finish(&mut self) -> Result<(), Error> {
+        self.gpu.wait()
+    }
+}
+
+/// Called after each step for each running sequence: (the batcher, its request, its position, its slot)
+pub type StepCheck<'a, B> = dyn FnMut(&B, usize, usize, usize) -> Result<(), Error> + 'a;
+
+/// Every request served to the end, its slots and blocks reused as requests finish. A request is admitted in
+/// submission order when a slot is free and its worst case fits in the free blocks (so nothing is ever preempted);
+/// each step feeds every running sequence one token. `check`, if given, is called after each step with (request,
+/// its position, the slot's index) to compare logits.
+pub fn serve<B: Batcher>(
+    gpu: &mut B,
+    requests: &[Request],
+    mut check: Option<&mut StepCheck<B>>,
+) -> Result<Served, Error> {
+    let (capacity, blocks, most) = gpu.limits();
+    let mut free: Vec<i32> = (0..blocks as i32).rev().collect();
     let mut waiting: std::collections::VecDeque<usize> = (0..requests.len()).collect();
     let mut active: Vec<Active> = Vec::new();
     let mut served = Served {
@@ -419,13 +451,12 @@ pub fn serve(gpu: &mut GpuBatch, requests: &[Request], mut check: Option<&mut St
     };
     for r in requests {
         let need = r.prompt.len() + r.max_tokens;
-        if r.prompt.is_empty() || need > gpu.capacity || need.div_ceil(BLOCK_TOKENS) > gpu.blocks {
+        if r.prompt.is_empty() || need > capacity || need.div_ceil(BLOCK_TOKENS) > blocks {
             return Err(Error::CacheFull(format!(
-                "a request of {} prompt tokens and {} more: the GPU holds {} positions a sequence, {} blocks",
+                "a request of {} prompt tokens and {} more: the GPU holds {capacity} positions a sequence, {blocks} \
+                 blocks",
                 r.prompt.len(),
-                r.max_tokens,
-                gpu.capacity,
-                gpu.blocks
+                r.max_tokens
             )));
         }
     }
@@ -434,7 +465,7 @@ pub fn serve(gpu: &mut GpuBatch, requests: &[Request], mut check: Option<&mut St
     while !waiting.is_empty() || !active.is_empty() {
         while let Some(&r) = waiting.front() {
             let need = (requests[r].prompt.len() + requests[r].max_tokens).div_ceil(BLOCK_TOKENS);
-            if active.len() >= gpu.admit.min(gpu.max_batch) || need > free.len() {
+            if active.len() >= most || need > free.len() {
                 break;
             }
             waiting.pop_front();
@@ -472,9 +503,9 @@ pub fn serve(gpu: &mut GpuBatch, requests: &[Request], mut check: Option<&mut St
                 check(gpu, a.request, a.fed, i)?;
             }
         }
-        let mut i = 0;
-        while i < active.len() {
-            let a = &mut active[i];
+        // Every slot's token taken by the slot's index in this step, before any slot moves
+        let mut finished = Vec::new();
+        for (i, a) in active.iter_mut().enumerate() {
             a.fed += 1;
             let r = &requests[a.request];
             if a.fed >= r.prompt.len() {
@@ -482,16 +513,123 @@ pub fn serve(gpu: &mut GpuBatch, requests: &[Request], mut check: Option<&mut St
                 a.next = Some(chosen[i]);
             }
             if served.outputs[a.request].len() == r.max_tokens {
-                // finished: its slot and blocks go back; the last slot moves into its place
-                let done = active.swap_remove(i);
-                free.extend(done.blocks);
-                changed = true;
-                continue;
+                finished.push(i);
             }
-            i += 1;
+        }
+        // Then the finished ones leave, from the highest slot down: each swap_remove moves the last slot into the
+        // freed one, and the last is never one still to be removed
+        for &i in finished.iter().rev() {
+            let done = active.swap_remove(i);
+            free.extend(done.blocks);
+            changed = true;
         }
     }
-    gpu.gpu.wait()?;
+    gpu.finish()?;
     served.seconds = t0.elapsed().as_secs_f64();
     Ok(served)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A stand-in for the GPU: each slot's sequence lives in its blocks (keyed by its first block, as the GPU's cache
+    // lives in the pool, not in the slot), and the next token is a hash of every token the sequence has been fed. A
+    // slot that moved and took another's token, or a sequence fed at the wrong position, gives different tokens.
+    struct Fake {
+        limits: (usize, usize, usize),
+        slots: Vec<Slot>,
+        fed: std::collections::HashMap<i32, Vec<u32>>,
+    }
+
+    impl Fake {
+        fn new(most: usize) -> Fake {
+            Fake {
+                limits: (128, 64, most),
+                slots: Vec::new(),
+                fed: Default::default(),
+            }
+        }
+    }
+
+    impl Batcher for Fake {
+        fn limits(&self) -> (usize, usize, usize) {
+            self.limits
+        }
+        fn set_slots(&mut self, slots: &[Slot]) -> Result<(), Error> {
+            self.slots = slots.to_vec();
+            for s in slots {
+                // a sequence's history is its first pos tokens (a new one starts empty, as a reused block's old
+                // keys and values are masked by the position)
+                self.fed.entry(s.blocks[0]).or_default().truncate(s.pos);
+            }
+            Ok(())
+        }
+        fn step(&mut self, tokens: &[u32]) -> Result<Vec<u32>, Error> {
+            let mut out = Vec::new();
+            for (i, &t) in tokens.iter().enumerate() {
+                let slot = &mut self.slots[i];
+                let h = self.fed.entry(slot.blocks[0]).or_default();
+                assert_eq!(h.len(), slot.pos, "a sequence fed at the wrong position");
+                h.push(t);
+                slot.pos += 1;
+                let mut x: u64 = 1469598103934665603;
+                for &v in h.iter() {
+                    x = (x ^ v as u64).wrapping_mul(1099511628211);
+                }
+                out.push((x % 50_000) as u32);
+            }
+            Ok(out)
+        }
+        fn finish(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    fn requests() -> Vec<Request> {
+        (0..12)
+            .map(|i| Request {
+                prompt: (0..3 + (i * 5) % 9).map(|k| (i * 100 + k) as u32).collect(),
+                max_tokens: 2 + (i * 7) % 11,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_batch_gives_each_request_its_tokens_alone() {
+        let reqs = requests();
+        let alone: Vec<Vec<u32>> = reqs
+            .iter()
+            .map(|r| {
+                serve(&mut Fake::new(1), std::slice::from_ref(r), None)
+                    .unwrap()
+                    .outputs
+                    .remove(0)
+            })
+            .collect();
+        for most in [1, 2, 3, 5, 8, 12] {
+            let served = serve(&mut Fake::new(most), &reqs, None).unwrap();
+            assert_eq!(served.outputs, alone, "a batch of up to {most}");
+            assert!(served.peak_batch <= most);
+            let fed: usize = reqs.iter().map(|r| r.prompt.len() + r.max_tokens - 1).sum();
+            assert_eq!(
+                served.tokens, fed,
+                "every request fed its prompt and all but its last token"
+            );
+        }
+    }
+
+    #[test]
+    fn requests_wait_for_blocks_and_reuse_them() {
+        // 64 blocks of 16 positions; each request needs 5 (up to 80 positions), so at most 12 run at once
+        let reqs: Vec<Request> = (0..30)
+            .map(|i| Request {
+                prompt: vec![i as u32; 70],
+                max_tokens: 10,
+            })
+            .collect();
+        let served = serve(&mut Fake::new(32), &reqs, None).unwrap();
+        assert_eq!(served.peak_batch, 12);
+        assert!(served.outputs.iter().all(|o| o.len() == 10));
+    }
 }
