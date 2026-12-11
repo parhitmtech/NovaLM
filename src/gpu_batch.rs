@@ -1,0 +1,495 @@
+//! Serving a batch of sequences on the GPU (L8): NovaComp's `examples/kernels/llama_batch.nova`, where each kernel
+//! takes B sequences, each with its own position, token and block table into one shared paged KV pool.
+//!
+//! [`GpuBatch`] holds the weights, the pool, and up to `max_batch` slots. A step decodes one token for each of the
+//! first B slots: the host writes each slot's token (a prompt's, or the one it generated last), the kernels run (one
+//! CUDA graph per batch size, captured the first time that size steps), and the B chosen tokens come back, four bytes
+//! each. A projection reads each weight once a step for the whole batch, so a step's cost grows far more slowly than
+//! B. [`serve`] runs requests through it: a request is admitted when a slot is free and its worst case (its prompt
+//! and all it may generate) fits in the free blocks, as the L4 scheduler's Reserve policy admits; prompts are fed one
+//! token a step, so a request can join while others are generating (continuous batching); a finished request gives
+//! its slot and its blocks back.
+
+use crate::Error;
+use crate::gpu::{Arg, Buffer, Gpu, Graph, cdiv, split_plan, upload_weights};
+use crate::model::{Config, Model};
+use std::collections::HashMap;
+use std::path::Path;
+
+/// The kernels a batched step launches, as compiled from NovaComp's examples/kernels/llama_batch.nova
+pub const BATCH_KERNELS: [&str; 11] = [
+    "embed_b",
+    "rmsnorm_b",
+    "matvec_b",
+    "matvec_add_b",
+    "swiglu_matvec_add_b",
+    "rope_store_b",
+    "attend_split_b",
+    "attend_combine_b",
+    "argmax_blocks_b",
+    "argmax_final_b",
+    "advance_b",
+];
+
+/// Positions in a block of the paged pool (llama_batch.nova's kernels assume 16)
+pub const BLOCK_TOKENS: usize = 16;
+
+/// A slot's sequence, as the device needs it: its blocks in order, and its position (the tokens already in its cache)
+#[derive(Clone, Debug)]
+pub struct Slot {
+    pub blocks: Vec<i32>,
+    pub pos: usize,
+}
+
+/// A model on the GPU for batches of sequences
+pub struct GpuBatch {
+    pub gpu: Gpu,
+    config: Config,
+    weights: HashMap<String, Buffer>,
+    keys: Buffer,
+    values: Buffer,
+    tables: Buffer, // [max_batch, max_blocks] block ids
+    pos: Buffer,    // [max_batch] positions, as floats: rope_store_b and attend_split_b read them, advance_b moves them
+    tokens: Buffer, // [max_batch] tokens, as floats: the host writes them, argmax_final_b overwrites them
+    cos: Buffer,
+    sin: Buffer,
+    scratch: HashMap<&'static str, Buffer>,
+    graphs: HashMap<usize, Graph>,
+    pub capacity: usize,   // positions a sequence may reach
+    pub max_batch: usize,  // slots
+    pub max_blocks: usize, // blocks a sequence may hold
+    pub blocks: usize,     // blocks in the pool
+    pub admit: usize,      // the most sequences serve runs at once (at most max_batch)
+    pub use_graphs: bool,
+}
+
+impl GpuBatch {
+    /// The model's weights (f32) on the GPU, a pool of `blocks` blocks, and `max_batch` slots of up to `capacity`
+    /// positions each
+    pub fn new(
+        model: &Model,
+        kernels: &Path,
+        max_batch: usize,
+        capacity: usize,
+        blocks: usize,
+    ) -> Result<GpuBatch, Error> {
+        let gpu = Gpu::open(kernels, &BATCH_KERNELS)?;
+        let c = model.config.clone();
+        let weights = upload_weights(&gpu, model, false)?;
+        let kv_dim = c.kv_heads * c.head_dim;
+        let pool = blocks * c.layers * BLOCK_TOKENS * kv_dim * 4;
+        let max_blocks = capacity.div_ceil(BLOCK_TOKENS);
+        let (mut cos, mut sin) = (Vec::new(), Vec::new());
+        for p in 0..capacity {
+            let (c2, s2) = crate::model::rope_angles(p, c.head_dim, c.rope_theta);
+            cos.extend(c2);
+            sin.extend(s2);
+        }
+        let (h, d, b) = (c.heads, c.head_dim, max_batch);
+        let mut scratch = HashMap::new();
+        for (name, n) in [
+            ("x", b * c.hidden),
+            ("xn", b * c.hidden),
+            ("qkv", b * (h + 2 * c.kv_heads) * d),
+            ("att", b * h * d),
+            ("pm", b * h * 16),
+            ("pl", b * h * 16),
+            ("pacc", b * h * 16 * d),
+            ("gu", b * 2 * c.intermediate),
+            ("logits", b * c.vocab),
+            ("best", b * c.vocab.div_ceil(1024)),
+            ("at", b * c.vocab.div_ceil(1024)),
+        ] {
+            scratch.insert(name, gpu.alloc(n * 4)?);
+        }
+        Ok(GpuBatch {
+            keys: gpu.alloc(pool)?,
+            values: gpu.alloc(pool)?,
+            tables: gpu.alloc(max_batch * max_blocks * 4)?,
+            pos: gpu.alloc(max_batch * 4)?,
+            tokens: gpu.alloc(max_batch * 4)?,
+            cos: gpu.upload(&cos)?,
+            sin: gpu.upload(&sin)?,
+            gpu,
+            config: c,
+            weights,
+            scratch,
+            graphs: HashMap::new(),
+            capacity,
+            max_batch,
+            max_blocks,
+            blocks,
+            admit: max_batch,
+            use_graphs: true,
+        })
+    }
+
+    fn w(&self, name: &str) -> Result<Arg, Error> {
+        self.weights
+            .get(name)
+            .map(|b| Arg::Ptr(b.ptr))
+            .ok_or_else(|| Error::Format(format!("no tensor '{name}' on the GPU")))
+    }
+
+    fn s(&self, name: &str) -> Arg {
+        Arg::Ptr(self.scratch[name].ptr)
+    }
+
+    /// The slots' block tables and positions, written to the device: after sequences join or leave, as the slots'
+    /// order is the kernels' batch axis
+    pub fn set_slots(&mut self, slots: &[Slot]) -> Result<(), Error> {
+        if slots.len() > self.max_batch {
+            return Err(Error::CacheFull(format!("{} slots of {}", slots.len(), self.max_batch)));
+        }
+        let mut tables = vec![0i32; self.max_batch * self.max_blocks];
+        let mut pos = vec![0f32; self.max_batch];
+        for (i, s) in slots.iter().enumerate() {
+            if s.blocks.len() > self.max_blocks {
+                return Err(Error::CacheFull(format!("a sequence of {} blocks", s.blocks.len())));
+            }
+            tables[i * self.max_blocks..i * self.max_blocks + s.blocks.len()].copy_from_slice(&s.blocks);
+            pos[i] = s.pos as f32;
+        }
+        self.gpu.wait()?;
+        self.gpu.write(&self.tables, &tables)?;
+        self.gpu.write(&self.pos, &pos)
+    }
+
+    /// One step for the first `tokens.len()` slots: each slot's token fed, its next token chosen and returned. The
+    /// caller keeps each slot's position below `capacity` and its blocks enough for it.
+    pub fn step(&mut self, tokens: &[u32]) -> Result<Vec<u32>, Error> {
+        let b = tokens.len();
+        if b == 0 || b > self.max_batch {
+            return Err(Error::Format(format!(
+                "a step of {b} sequences (1 to {})",
+                self.max_batch
+            )));
+        }
+        let t: Vec<f32> = tokens.iter().map(|&t| t as f32).collect();
+        self.gpu.wait()?;
+        self.gpu.write(&self.tokens, &t)?;
+        if self.use_graphs {
+            if !self.graphs.contains_key(&b) {
+                self.gpu.begin_capture()?;
+                let launched = self.launch_step(b);
+                let graph = self.gpu.end_capture();
+                launched?;
+                self.graphs.insert(b, graph?);
+            }
+            let g = self.graphs.remove(&b).unwrap();
+            let r = self.gpu.replay(&g);
+            self.graphs.insert(b, g);
+            r?;
+        } else {
+            self.launch_step(b)?;
+        }
+        let mut out = vec![0f32; b];
+        self.gpu.wait()?;
+        self.gpu.read(&self.tokens, &mut out)?;
+        Ok(out.iter().map(|&t| t as u32).collect())
+    }
+
+    /// The last step's logits for slot `i`
+    pub fn logits(&self, i: usize) -> Result<Vec<f32>, Error> {
+        let v = self.config.vocab;
+        let mut all = vec![0f32; (i + 1) * v];
+        self.gpu.wait()?;
+        self.gpu.read(&self.scratch["logits"], &mut all)?;
+        Ok(all[i * v..].to_vec())
+    }
+
+    // A step's launches for the first b slots, in llama_batch.nova's order
+    fn launch_step(&mut self, b: usize) -> Result<(), Error> {
+        let c = self.config.clone();
+        let (hd, kv) = (c.head_dim, c.kv_heads);
+        let qkv = (c.heads + 2 * kv) * hd;
+        let eps = Arg::F32(c.eps);
+        let i = |n: usize| Arg::I32(n as i32);
+        let bb = cdiv(b, 16);
+        let (bu, nb) = (b as u32, c.vocab.div_ceil(1024));
+        let (tokens, pos, tables) = (
+            Arg::Ptr(self.tokens.ptr),
+            Arg::Ptr(self.pos.ptr),
+            Arg::Ptr(self.tables.ptr),
+        );
+        let (cos, sin) = (Arg::Ptr(self.cos.ptr), Arg::Ptr(self.sin.ptr));
+        let pool = (Arg::Ptr(self.keys.ptr), Arg::Ptr(self.values.ptr));
+        let (chunk, parts) = split_plan(self.capacity);
+        let args = [self.w("model.embed_tokens.weight")?, tokens, self.s("x"), i(c.hidden)];
+        self.gpu.launch("embed_b", (cdiv(c.hidden, 64), bu, 1), &args)?;
+        for l in 0..c.layers {
+            let p = |s: &str| format!("model.layers.{l}.{s}");
+            let args = [
+                self.s("x"),
+                self.w(&p("input_layernorm.weight"))?,
+                self.s("xn"),
+                i(c.hidden),
+                eps,
+            ];
+            self.gpu.launch("rmsnorm_b", (bu, 1, 1), &args)?;
+            let args = [
+                self.w(&p("qkv"))?,
+                self.s("xn"),
+                self.s("qkv"),
+                i(qkv),
+                i(c.hidden),
+                i(b),
+            ];
+            self.gpu.launch("matvec_b", (qkv as u32, bb, 1), &args)?;
+            let args = [
+                self.s("qkv"),
+                cos,
+                sin,
+                pos,
+                pool.0,
+                pool.1,
+                tables,
+                i(c.heads),
+                i(kv),
+                i(hd),
+                i(l),
+                i(c.layers),
+                i(self.max_blocks),
+                i(qkv),
+            ];
+            self.gpu.launch("rope_store_b", ((c.heads + kv) as u32, bu, 1), &args)?;
+            let args = [
+                self.s("qkv"),
+                pool.0,
+                pool.1,
+                tables,
+                pos,
+                self.s("pm"),
+                self.s("pl"),
+                self.s("pacc"),
+                i(chunk),
+                i(l),
+                i(c.layers),
+                i(c.heads),
+                i(kv),
+                i(hd),
+                i(self.max_blocks),
+                i(qkv),
+                Arg::F32(1.0 / (hd as f32).sqrt()),
+            ];
+            self.gpu
+                .launch("attend_split_b", (parts as u32, c.heads as u32, bu), &args)?;
+            let args = [
+                self.s("pm"),
+                self.s("pl"),
+                self.s("pacc"),
+                self.s("att"),
+                i(parts),
+                i(c.heads),
+                i(hd),
+            ];
+            self.gpu.launch("attend_combine_b", (c.heads as u32, bu, 1), &args)?;
+            let args = [
+                self.w(&p("self_attn.o_proj.weight"))?,
+                self.s("att"),
+                self.s("x"),
+                i(c.hidden),
+                i(c.heads * hd),
+                i(b),
+            ];
+            self.gpu.launch("matvec_add_b", (c.hidden as u32, bb, 1), &args)?;
+            let args = [
+                self.s("x"),
+                self.w(&p("post_attention_layernorm.weight"))?,
+                self.s("xn"),
+                i(c.hidden),
+                eps,
+            ];
+            self.gpu.launch("rmsnorm_b", (bu, 1, 1), &args)?;
+            let gu_rows = 2 * c.intermediate;
+            let args = [
+                self.w(&p("gate_up"))?,
+                self.s("xn"),
+                self.s("gu"),
+                i(gu_rows),
+                i(c.hidden),
+                i(b),
+            ];
+            self.gpu.launch("matvec_b", (gu_rows as u32, bb, 1), &args)?;
+            let args = [
+                self.w(&p("mlp.down_proj.weight"))?,
+                self.s("gu"),
+                self.s("x"),
+                i(c.hidden),
+                i(c.intermediate),
+                i(b),
+            ];
+            self.gpu
+                .launch("swiglu_matvec_add_b", (c.hidden as u32, bb, 1), &args)?;
+        }
+        let head = if c.tied {
+            "model.embed_tokens.weight"
+        } else {
+            "lm_head.weight"
+        };
+        let args = [
+            self.s("x"),
+            self.w("model.norm.weight")?,
+            self.s("xn"),
+            i(c.hidden),
+            eps,
+        ];
+        self.gpu.launch("rmsnorm_b", (bu, 1, 1), &args)?;
+        let args = [
+            self.w(head)?,
+            self.s("xn"),
+            self.s("logits"),
+            i(c.vocab),
+            i(c.hidden),
+            i(b),
+        ];
+        self.gpu.launch("matvec_b", (c.vocab as u32, bb, 1), &args)?;
+        let args = [self.s("logits"), self.s("best"), self.s("at"), i(c.vocab), i(nb)];
+        self.gpu.launch("argmax_blocks_b", (nb as u32, bu, 1), &args)?;
+        let args = [self.s("best"), self.s("at"), tokens, i(nb)];
+        self.gpu.launch("argmax_final_b", (bu, 1, 1), &args)?;
+        self.gpu.launch("advance_b", (cdiv(b, 64), 1, 1), &[pos, i(b)])?;
+        Ok(())
+    }
+}
+
+impl Drop for GpuBatch {
+    fn drop(&mut self) {
+        let none = || Buffer { ptr: 0, bytes: 0 };
+        let mut all: Vec<Buffer> = self.weights.drain().map(|(_, b)| b).collect();
+        all.extend(self.scratch.drain().map(|(_, b)| b));
+        for b in [
+            &mut self.keys,
+            &mut self.values,
+            &mut self.tables,
+            &mut self.pos,
+            &mut self.tokens,
+            &mut self.cos,
+            &mut self.sin,
+        ] {
+            all.push(std::mem::replace(b, none()));
+        }
+        for b in all {
+            self.gpu.free(b);
+        }
+    }
+}
+
+/// A request to serve: its prompt, and the tokens to generate
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub prompt: Vec<u32>,
+    pub max_tokens: usize,
+}
+
+/// What a run did
+#[derive(Clone, Debug, Default)]
+pub struct Served {
+    pub outputs: Vec<Vec<u32>>, // each request's generated tokens, in submission order
+    pub steps: usize,
+    pub tokens: usize,    // tokens fed (prompts and generated), summed over steps
+    pub batch_sum: usize, // sequences in each step, summed: over steps, the mean batch
+    pub peak_batch: usize,
+    pub seconds: f64,
+}
+
+struct Active {
+    request: usize,
+    blocks: Vec<i32>,
+    fed: usize,        // tokens in its cache
+    next: Option<u32>, // the token it chose last step, to feed next
+}
+
+/// Called after each step for each running sequence: (the GPU, its request, its position, its slot)
+pub type StepCheck<'a> = dyn FnMut(&GpuBatch, usize, usize, usize) -> Result<(), Error> + 'a;
+
+/// Every request served to the end on `gpu`, its slots and blocks reused as requests finish. A request is admitted
+/// in submission order when a slot is free and its worst case fits in the free blocks (so nothing is ever
+/// preempted); each step feeds every running sequence one token. `check`, if given, is called after each step with
+/// (request, its position, the slot's index) to compare logits.
+pub fn serve(gpu: &mut GpuBatch, requests: &[Request], mut check: Option<&mut StepCheck>) -> Result<Served, Error> {
+    let mut free: Vec<i32> = (0..gpu.blocks as i32).rev().collect();
+    let mut waiting: std::collections::VecDeque<usize> = (0..requests.len()).collect();
+    let mut active: Vec<Active> = Vec::new();
+    let mut served = Served {
+        outputs: vec![Vec::new(); requests.len()],
+        ..Default::default()
+    };
+    for r in requests {
+        let need = r.prompt.len() + r.max_tokens;
+        if r.prompt.is_empty() || need > gpu.capacity || need.div_ceil(BLOCK_TOKENS) > gpu.blocks {
+            return Err(Error::CacheFull(format!(
+                "a request of {} prompt tokens and {} more: the GPU holds {} positions a sequence, {} blocks",
+                r.prompt.len(),
+                r.max_tokens,
+                gpu.capacity,
+                gpu.blocks
+            )));
+        }
+    }
+    let t0 = std::time::Instant::now();
+    let mut changed = true;
+    while !waiting.is_empty() || !active.is_empty() {
+        while let Some(&r) = waiting.front() {
+            let need = (requests[r].prompt.len() + requests[r].max_tokens).div_ceil(BLOCK_TOKENS);
+            if active.len() >= gpu.admit.min(gpu.max_batch) || need > free.len() {
+                break;
+            }
+            waiting.pop_front();
+            let blocks = (0..need).map(|_| free.pop().unwrap()).collect();
+            active.push(Active {
+                request: r,
+                blocks,
+                fed: 0,
+                next: None,
+            });
+            changed = true;
+        }
+        if changed {
+            let slots: Vec<Slot> = active
+                .iter()
+                .map(|a| Slot {
+                    blocks: a.blocks.clone(),
+                    pos: a.fed,
+                })
+                .collect();
+            gpu.set_slots(&slots)?;
+            changed = false;
+        }
+        let tokens: Vec<u32> = active
+            .iter()
+            .map(|a| a.next.unwrap_or_else(|| requests[a.request].prompt[a.fed]))
+            .collect();
+        let chosen = gpu.step(&tokens)?;
+        served.steps += 1;
+        served.tokens += active.len();
+        served.batch_sum += active.len();
+        served.peak_batch = served.peak_batch.max(active.len());
+        if let Some(check) = check.as_mut() {
+            for (i, a) in active.iter().enumerate() {
+                check(gpu, a.request, a.fed, i)?;
+            }
+        }
+        let mut i = 0;
+        while i < active.len() {
+            let a = &mut active[i];
+            a.fed += 1;
+            let r = &requests[a.request];
+            if a.fed >= r.prompt.len() {
+                served.outputs[a.request].push(chosen[i]);
+                a.next = Some(chosen[i]);
+            }
+            if served.outputs[a.request].len() == r.max_tokens {
+                // finished: its slot and blocks go back; the last slot moves into its place
+                let done = active.swap_remove(i);
+                free.extend(done.blocks);
+                changed = true;
+                continue;
+            }
+            i += 1;
+        }
+    }
+    gpu.gpu.wait()?;
+    served.seconds = t0.elapsed().as_secs_f64();
+    Ok(served)
+}

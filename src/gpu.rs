@@ -156,8 +156,8 @@ impl Driver {
 
 /// A buffer in GPU memory
 pub struct Buffer {
-    ptr: DevicePtr,
-    bytes: usize,
+    pub(crate) ptr: DevicePtr,
+    pub(crate) bytes: usize,
 }
 
 /// A kernel's argument
@@ -414,7 +414,7 @@ pub const KERNELS: [&str; 19] = [
     "swiglu_matvec_add_bf16",
 ];
 
-fn cdiv(a: usize, b: usize) -> u32 {
+pub(crate) fn cdiv(a: usize, b: usize) -> u32 {
     a.div_ceil(b) as u32
 }
 
@@ -425,7 +425,7 @@ const HEAD_ROWS: usize = 8;
 
 /// Decode attention's parts (llama.nova's attend_split): up to 16 parts of the cache's capacity, each a multiple of
 /// the kernel's 16 positions a step. Returns (positions a part, parts).
-fn split_plan(capacity: usize) -> (usize, usize) {
+pub(crate) fn split_plan(capacity: usize) -> (usize, usize) {
     let chunk = 16 * capacity.div_ceil(16).div_ceil(16);
     (chunk, capacity.div_ceil(chunk))
 }
@@ -434,6 +434,63 @@ fn split_plan(capacity: usize) -> (usize, usize) {
 fn at(b: &Buffer, bytes: usize) -> Arg {
     assert!(bytes <= b.bytes, "a view past a buffer's end");
     Arg::Ptr(b.ptr + bytes as u64)
+}
+
+/// A model's weights on the GPU, as the kernels read them: q/k/v joined into one matrix and gate/up into another (so
+/// each is one projection), the norms' weights f32, and the matrices (the projections and the embedding table) f32,
+/// or bf16 when `bf16` (a model stored in bf16 keeps exactly its values; an f32 one is rounded to the nearest bf16)
+pub(crate) fn upload_weights(
+    gpu: &Gpu,
+    model: &Model,
+    bf16: bool,
+) -> Result<std::collections::HashMap<String, Buffer>, Error> {
+    let c = &model.config;
+    let w = model.weights();
+    let read = |name: &str| -> Result<Vec<f32>, Error> {
+        let t = w
+            .tensor(name)
+            .ok_or_else(|| Error::Format(format!("no tensor '{name}'")))?;
+        Ok((0..t.len()).map(|i| t.get(i)).collect())
+    };
+    let mut weights = std::collections::HashMap::new();
+    let mut one = |name: String, values: Vec<f32>, matrix: bool| -> Result<(), Error> {
+        let buffer = if matrix && bf16 {
+            let bits: Vec<u16> = values.iter().map(|&x| crate::weights::f32_to_bf16(x)).collect();
+            gpu.upload(&bits)?
+        } else {
+            gpu.upload(&values)?
+        };
+        weights.insert(name, buffer);
+        Ok(())
+    };
+    one(
+        "model.embed_tokens.weight".into(),
+        read("model.embed_tokens.weight")?,
+        true,
+    )?;
+    one("model.norm.weight".into(), read("model.norm.weight")?, false)?;
+    if !c.tied {
+        one("lm_head.weight".into(), read("lm_head.weight")?, true)?;
+    }
+    for l in 0..c.layers {
+        let p = |s: &str| format!("model.layers.{l}.{s}");
+        for (s, matrix) in [
+            ("input_layernorm.weight", false),
+            ("post_attention_layernorm.weight", false),
+            ("self_attn.o_proj.weight", true),
+            ("mlp.down_proj.weight", true),
+        ] {
+            one(p(s), read(&p(s))?, matrix)?;
+        }
+        let mut qkv = read(&p("self_attn.q_proj.weight"))?;
+        qkv.extend(read(&p("self_attn.k_proj.weight"))?);
+        qkv.extend(read(&p("self_attn.v_proj.weight"))?);
+        one(p("qkv"), qkv, true)?;
+        let mut gu = read(&p("mlp.gate_proj.weight"))?;
+        gu.extend(read(&p("mlp.up_proj.weight"))?);
+        one(p("gate_up"), gu, true)?;
+    }
+    Ok(weights)
 }
 
 /// A model on the GPU: its weights, its KV cache for one sequence, and the buffers of a step. Fused as llama.nova's
@@ -469,52 +526,7 @@ impl GpuModel {
     pub fn new(model: &Model, kernels: &Path, capacity: usize, bf16: bool) -> Result<GpuModel, Error> {
         let gpu = Gpu::open(kernels, &KERNELS)?;
         let c = model.config.clone();
-        let w = model.weights();
-        let read = |name: &str| -> Result<Vec<f32>, Error> {
-            let t = w
-                .tensor(name)
-                .ok_or_else(|| Error::Format(format!("no tensor '{name}'")))?;
-            Ok((0..t.len()).map(|i| t.get(i)).collect())
-        };
-        let mut weights = std::collections::HashMap::new();
-        // A norm's weights, always f32; a matrix, f32 or bf16
-        let mut one = |name: String, values: Vec<f32>, matrix: bool| -> Result<(), Error> {
-            let buffer = if matrix && bf16 {
-                let bits: Vec<u16> = values.iter().map(|&x| crate::weights::f32_to_bf16(x)).collect();
-                gpu.upload(&bits)?
-            } else {
-                gpu.upload(&values)?
-            };
-            weights.insert(name, buffer);
-            Ok(())
-        };
-        one(
-            "model.embed_tokens.weight".into(),
-            read("model.embed_tokens.weight")?,
-            true,
-        )?;
-        one("model.norm.weight".into(), read("model.norm.weight")?, false)?;
-        if !c.tied {
-            one("lm_head.weight".into(), read("lm_head.weight")?, true)?;
-        }
-        for l in 0..c.layers {
-            let p = |s: &str| format!("model.layers.{l}.{s}");
-            for (s, matrix) in [
-                ("input_layernorm.weight", false),
-                ("post_attention_layernorm.weight", false),
-                ("self_attn.o_proj.weight", true),
-                ("mlp.down_proj.weight", true),
-            ] {
-                one(p(s), read(&p(s))?, matrix)?;
-            }
-            let mut qkv = read(&p("self_attn.q_proj.weight"))?;
-            qkv.extend(read(&p("self_attn.k_proj.weight"))?);
-            qkv.extend(read(&p("self_attn.v_proj.weight"))?);
-            one(p("qkv"), qkv, true)?;
-            let mut gu = read(&p("mlp.gate_proj.weight"))?;
-            gu.extend(read(&p("mlp.up_proj.weight"))?);
-            one(p("gate_up"), gu, true)?;
-        }
+        let weights = upload_weights(&gpu, model, bf16)?;
         let kv_dim = c.kv_heads * c.head_dim;
         let max_blocks = capacity.div_ceil(16);
         let pool = max_blocks * c.layers * 16 * kv_dim * 4;

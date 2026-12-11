@@ -49,13 +49,15 @@ fn main() {
         ["tiny", out, seed, "--bf16"] => seed.parse().map_err(Into::into).and_then(|s| novalm::tiny::write_as(Path::new(out), s, true).map_err(Into::into)),
         ["tiny", out, seed] => seed.parse().map_err(Into::into).and_then(|s| novalm::tiny::write(Path::new(out), s).map_err(Into::into)),
         ["dump", file, dir] => dump(Path::new(file), Path::new(dir)),
+        ["gpu-serve", file, kernels] => gpu_serve(Path::new(file), Path::new(kernels), 32),
+        ["gpu-serve", file, kernels, "--requests", n] => n.parse().map_err(Into::into).and_then(|n| gpu_serve(Path::new(file), Path::new(kernels), n)),
         ["gpu-check", file, kernels] => gpu_check(Path::new(file), Path::new(kernels), 64),
         ["gpu-check", file, kernels, "--tokens", n] => n.parse().map_err(Into::into).and_then(|n| gpu_check(Path::new(file), Path::new(kernels), n)),
         ["logits", file, tokens @ ..] if !tokens.is_empty() => logits(Path::new(file), tokens),
         ["generate", file, prompt] => generate(Path::new(file), prompt, 64),
         ["generate", file, prompt, "--tokens", n] => n.parse().map_err(Into::into).and_then(|n| generate(Path::new(file), prompt, n)),
         _ => Err(
-            "usage: novalm fetch REPO DIR | convert DIR OUT.nvw [--f32] | info FILE.nvw | verify FILE.nvw [DIR] | generate FILE.nvw PROMPT [--tokens N] | kv-bench FILE.nvw | plan FILE.nvw BUDGET | serve-bench FILE.nvw BUDGET | rollout-bench FILE.nvw | dump FILE.nvw DIR | gpu-check FILE.nvw KERNELS [--tokens N] | logits FILE.nvw TOKEN... | tiny OUT.nvw [SEED [--bf16]]".into(),
+            "usage: novalm fetch REPO DIR | convert DIR OUT.nvw [--f32] | info FILE.nvw | verify FILE.nvw [DIR] | generate FILE.nvw PROMPT [--tokens N] | kv-bench FILE.nvw | plan FILE.nvw BUDGET | serve-bench FILE.nvw BUDGET | rollout-bench FILE.nvw | dump FILE.nvw DIR | gpu-check FILE.nvw KERNELS [--tokens N] | gpu-serve FILE.nvw BATCH_KERNELS [--requests N] | logits FILE.nvw TOKEN... | tiny OUT.nvw [SEED [--bf16]]".into(),
         ),
     };
     if let Err(e) = result {
@@ -564,6 +566,137 @@ fn gpu_check_one(
         return Err("the GPU's forward pass differs from the CPU's".into());
     }
     Ok(())
+}
+
+// N requests of different lengths, from one text: request i's prompt a stretch of it, and its own number to generate
+#[cfg(target_os = "linux")]
+fn serve_requests(tokenizer: &Tokenizer, n: usize) -> Vec<novalm::gpu_batch::Request> {
+    let text = tokenizer.encode(
+        "The lighthouse keeper climbed the stairs every evening, and from the top he watched the ships come in \
+         across the bay. Some nights the fog rolled over the water so thick that he could not see the rocks below, \
+         and he kept the lamp burning until morning. The harbor master said he had never lost a ship.",
+    );
+    (0..n)
+        .map(|i| {
+            let start = (i * 3) % 20;
+            let len = 4 + (i * 7) % 24;
+            novalm::gpu_batch::Request {
+                prompt: text[start..(start + len).min(text.len())].to_vec(),
+                max_tokens: 16 + (i * 13) % 48,
+            }
+        })
+        .collect()
+}
+
+// Greedy decoding on the CPU, exactly max_tokens (gpu_batch::serve does not stop at an end token)
+#[cfg(target_os = "linux")]
+fn cpu_greedy(model: &Model, prompt: &[u32], n: usize) -> Result<Vec<u32>> {
+    let mut cache = KvCache::new(&model.config, prompt.len() + n);
+    let mut logits = Vec::new();
+    for &t in prompt {
+        logits = model.forward(t, &mut cache)?;
+    }
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let next = argmax(&logits) as u32;
+        out.push(next);
+        logits = model.forward(next, &mut cache)?;
+    }
+    Ok(out)
+}
+
+/// L8: requests served in batches on the GPU (llama_batch.nova's kernels): each request's tokens against its
+/// tokens decoded alone on the CPU, every step's logits too at a batch of 8, then throughput at batch sizes 1 to 32
+#[cfg(target_os = "linux")]
+fn gpu_serve(file: &Path, kernels: &Path, n: usize) -> Result<()> {
+    use novalm::gpu_batch::{GpuBatch, serve};
+    let model = Model::new(WeightsFile::open(file)?)?;
+    let tokenizer = Tokenizer::from_json(model.weights().tokenizer()?)?;
+    let requests = serve_requests(&tokenizer, n);
+    let capacity = requests
+        .iter()
+        .map(|r| r.prompt.len() + r.max_tokens)
+        .max()
+        .unwrap_or(1);
+    let max_batch = 32usize.min(n.max(1));
+    let blocks = max_batch * capacity.div_ceil(novalm::gpu_batch::BLOCK_TOKENS);
+    let mut gpu = GpuBatch::new(&model, kernels, max_batch, capacity, blocks)?;
+    // Each request decoded alone on the CPU: the tokens every batched run must give
+    let reference: Vec<Vec<u32>> = requests
+        .iter()
+        .map(|r| cpu_greedy(&model, &r.prompt, r.max_tokens))
+        .collect::<Result<_>>()?;
+    let generated: usize = requests.iter().map(|r| r.max_tokens).sum();
+    println!(
+        "{}: {n} requests (prompts of {} to {} tokens, {} to {} to generate, {generated} in all); {blocks} blocks of {} \
+         positions, up to {max_batch} sequences a step",
+        file.display(),
+        requests.iter().map(|r| r.prompt.len()).min().unwrap_or(0),
+        requests.iter().map(|r| r.prompt.len()).max().unwrap_or(0),
+        requests.iter().map(|r| r.max_tokens).min().unwrap_or(0),
+        requests.iter().map(|r| r.max_tokens).max().unwrap_or(0),
+        novalm::gpu_batch::BLOCK_TOKENS
+    );
+
+    // Every step's logits at a batch of 8, each sequence against the CPU's forward pass on its own cache
+    gpu.admit = 8.min(max_batch);
+    let mut caches: Vec<KvCache> = requests
+        .iter()
+        .map(|r| KvCache::new(&model.config, r.prompt.len() + r.max_tokens))
+        .collect();
+    let mut worst = 0.0f32;
+    let mut check = |g: &GpuBatch, request: usize, pos: usize, slot: usize| -> std::result::Result<(), novalm::Error> {
+        let r = &requests[request];
+        let token = if pos < r.prompt.len() {
+            r.prompt[pos]
+        } else {
+            reference[request][pos - r.prompt.len()]
+        };
+        let cpu = model.forward(token, &mut caches[request])?;
+        let got = g.logits(slot)?;
+        let top = cpu.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        let diff = cpu.iter().zip(&got).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        worst = worst.max(diff / top);
+        Ok(())
+    };
+    let checked = serve(&mut gpu, &requests, Some(&mut check))?;
+    let same = checked.outputs.iter().zip(&reference).filter(|(a, b)| a == b).count();
+    println!(
+        "batch of 8, every step checked: logits within {worst:.2e} of the CPU's (relative), {same} of {n} requests \
+         the CPU's tokens, {} steps, {:.1} sequences a step",
+        checked.steps,
+        checked.batch_sum as f64 / checked.steps as f64
+    );
+    let mut ok = same == n && worst <= 1e-3;
+
+    // Throughput: the same requests at each batch size, a warm-up run (capturing its CUDA graphs) then a timed one
+    println!("batch  steps  mean batch  tokens/s (fed)  generated/s  requests the CPU's");
+    for b in [1usize, 2, 4, 8, 16, 32] {
+        if b > max_batch {
+            break;
+        }
+        gpu.admit = b;
+        serve(&mut gpu, &requests, None)?;
+        let run = serve(&mut gpu, &requests, None)?;
+        let same = run.outputs.iter().zip(&reference).filter(|(a, b)| a == b).count();
+        ok &= same == n;
+        println!(
+            "{b:>5}  {:>5}  {:>10.1}  {:>14.1}  {:>11.1}  {same} of {n}",
+            run.steps,
+            run.batch_sum as f64 / run.steps as f64,
+            run.tokens as f64 / run.seconds,
+            generated as f64 / run.seconds
+        );
+    }
+    if !ok {
+        return Err("batched serving on the GPU differs from the CPU".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn gpu_serve(_: &Path, _: &Path, _: usize) -> Result<()> {
+    Err("the GPU forward pass is for Linux, where NVIDIA's driver is libcuda.so.1".into())
 }
 
 #[cfg(not(target_os = "linux"))]

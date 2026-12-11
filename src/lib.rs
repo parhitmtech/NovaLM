@@ -24,6 +24,7 @@
 
 pub mod ffi;
 pub mod gpu;
+pub mod gpu_batch;
 pub mod json;
 pub mod kv;
 mod map;
