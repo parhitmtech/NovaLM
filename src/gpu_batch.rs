@@ -19,12 +19,15 @@ use std::collections::HashMap;
 use std::path::Path;
 
 /// The kernels a batched step launches, as compiled from NovaComp's examples/kernels/llama_batch.nova
-pub const BATCH_KERNELS: [&str; 11] = [
+pub const BATCH_KERNELS: [&str; 14] = [
     "embed_b",
     "rmsnorm_b",
     "matvec_b",
     "matvec_add_b",
     "swiglu_matvec_add_b",
+    "matvec_part_b",
+    "swiglu_part_b",
+    "reduce_parts_b",
     "rope_store_b",
     "attend_split_b",
     "attend_combine_b",
@@ -35,6 +38,26 @@ pub const BATCH_KERNELS: [&str; 11] = [
 
 /// Positions in a block of the paged pool (llama_batch.nova's kernels assume 16)
 pub const BLOCK_TOKENS: usize = 16;
+
+/// A batched projection's parts along its columns (split-K): a projection's 16 x 16 tiles of rows by sequences are
+/// too few for the GPU when it has few rows (36 tiles for a 576-row projection, on 108 multiprocessors), so its
+/// columns are split until there are about two programs a multiprocessor, each part a multiple of the kernels' 64
+/// columns. Returns (columns a part, parts); one part is the projection's own kernel, more are matvec_part_b or
+/// swiglu_part_b then reduce_parts_b. NovaComp's llama_check.py chooses the same.
+pub fn split_k(rows: usize, cols: usize, batch_blocks: usize) -> (usize, usize) {
+    let (tiles, chunks) = (rows.div_ceil(16) * batch_blocks, cols.div_ceil(64));
+    let s = 216usize.div_ceil(tiles).clamp(1, chunks.max(1));
+    let chunk = 64 * chunks.div_ceil(s);
+    (chunk, cols.div_ceil(chunk))
+}
+
+/// What a projection does with its product
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Set,    // y = W x
+    Add,    // y += W x: into the residual
+    SwiGlu, // y += W (silu(gate) * up): x holds gate and up
+}
 
 /// A slot's sequence, as the device needs it: its blocks in order, and its position (the tokens already in its cache)
 #[derive(Clone, Debug)]
@@ -63,6 +86,28 @@ pub struct GpuBatch {
     pub blocks: usize,     // blocks in the pool
     pub admit: usize,      // the most sequences serve runs at once (at most max_batch)
     pub use_graphs: bool,
+}
+
+// The parts buffer: the most floats any projection's split-K parts take, for a batch of up to b
+fn parts_size(c: &Config, b: usize) -> usize {
+    let qkv = (c.heads + 2 * c.kv_heads) * c.head_dim;
+    let shapes = [
+        (qkv, c.hidden),
+        (c.hidden, c.heads * c.head_dim),
+        (2 * c.intermediate, c.hidden),
+        (c.hidden, c.intermediate),
+        (c.vocab, c.hidden),
+    ];
+    let mut most = 1;
+    for bb in 1..=b.div_ceil(16) {
+        for (rows, cols) in shapes {
+            let (_, parts) = split_k(rows, cols, bb);
+            if parts > 1 {
+                most = most.max(parts * (bb * 16).min(b) * rows);
+            }
+        }
+    }
+    most
 }
 
 impl GpuBatch {
@@ -99,6 +144,7 @@ impl GpuBatch {
             ("pacc", b * h * 16 * d),
             ("gu", b * 2 * c.intermediate),
             ("logits", b * c.vocab),
+            ("parts", parts_size(&c, b)),
             ("best", b * c.vocab.div_ceil(1024)),
             ("at", b * c.vocab.div_ceil(1024)),
         ] {
@@ -200,6 +246,41 @@ impl GpuBatch {
         Ok(all[i * v..].to_vec())
     }
 
+    // A projection for the first b slots: its own kernel, or split-K parts and their sum
+    #[allow(clippy::too_many_arguments)]
+    fn project(&mut self, kind: Kind, w: Arg, x: Arg, y: Arg, rows: usize, cols: usize, b: usize) -> Result<(), Error> {
+        let i = |n: usize| Arg::I32(n as i32);
+        let bb = b.div_ceil(16);
+        let (chunk, parts) = split_k(rows, cols, bb);
+        if parts == 1 {
+            let name = match kind {
+                Kind::Set => "matvec_b",
+                Kind::Add => "matvec_add_b",
+                Kind::SwiGlu => "swiglu_matvec_add_b",
+            };
+            let args = [w, x, y, i(rows), i(cols), i(b)];
+            return self.gpu.launch(name, (cdiv(rows, 16), bb as u32, 1), &args);
+        }
+        let name = if kind == Kind::SwiGlu {
+            "swiglu_part_b"
+        } else {
+            "matvec_part_b"
+        };
+        let args = [w, x, self.s("parts"), i(rows), i(cols), i(b), i(chunk)];
+        self.gpu
+            .launch(name, (cdiv(rows, 16), bb as u32, parts as u32), &args)?;
+        let args = [
+            self.s("parts"),
+            y,
+            i(rows),
+            i(b),
+            i(parts),
+            i(usize::from(kind != Kind::Set)),
+        ];
+        self.gpu
+            .launch("reduce_parts_b", (cdiv(rows, 1024), b as u32, 1), &args)
+    }
+
     // A step's launches for the first b slots, in llama_batch.nova's order
     fn launch_step(&mut self, b: usize) -> Result<(), Error> {
         let c = self.config.clone();
@@ -207,7 +288,6 @@ impl GpuBatch {
         let qkv = (c.heads + 2 * kv) * hd;
         let eps = Arg::F32(c.eps);
         let i = |n: usize| Arg::I32(n as i32);
-        let bb = cdiv(b, 16);
         let (bu, nb) = (b as u32, c.vocab.div_ceil(1024));
         let (tokens, pos, tables) = (
             Arg::Ptr(self.tokens.ptr),
@@ -229,15 +309,8 @@ impl GpuBatch {
                 eps,
             ];
             self.gpu.launch("rmsnorm_b", (bu, 1, 1), &args)?;
-            let args = [
-                self.w(&p("qkv"))?,
-                self.s("xn"),
-                self.s("qkv"),
-                i(qkv),
-                i(c.hidden),
-                i(b),
-            ];
-            self.gpu.launch("matvec_b", (cdiv(qkv, 16), bb, 1), &args)?;
+            let (w, xn, q) = (self.w(&p("qkv"))?, self.s("xn"), self.s("qkv"));
+            self.project(Kind::Set, w, xn, q, qkv, c.hidden, b)?;
             let args = [
                 self.s("qkv"),
                 cos,
@@ -286,15 +359,8 @@ impl GpuBatch {
                 i(hd),
             ];
             self.gpu.launch("attend_combine_b", (c.heads as u32, bu, 1), &args)?;
-            let args = [
-                self.w(&p("self_attn.o_proj.weight"))?,
-                self.s("att"),
-                self.s("x"),
-                i(c.hidden),
-                i(c.heads * hd),
-                i(b),
-            ];
-            self.gpu.launch("matvec_add_b", (cdiv(c.hidden, 16), bb, 1), &args)?;
+            let (w, att, x) = (self.w(&p("self_attn.o_proj.weight"))?, self.s("att"), self.s("x"));
+            self.project(Kind::Add, w, att, x, c.hidden, c.heads * hd, b)?;
             let args = [
                 self.s("x"),
                 self.w(&p("post_attention_layernorm.weight"))?,
@@ -304,25 +370,10 @@ impl GpuBatch {
             ];
             self.gpu.launch("rmsnorm_b", (bu, 1, 1), &args)?;
             let gu_rows = 2 * c.intermediate;
-            let args = [
-                self.w(&p("gate_up"))?,
-                self.s("xn"),
-                self.s("gu"),
-                i(gu_rows),
-                i(c.hidden),
-                i(b),
-            ];
-            self.gpu.launch("matvec_b", (cdiv(gu_rows, 16), bb, 1), &args)?;
-            let args = [
-                self.w(&p("mlp.down_proj.weight"))?,
-                self.s("gu"),
-                self.s("x"),
-                i(c.hidden),
-                i(c.intermediate),
-                i(b),
-            ];
-            self.gpu
-                .launch("swiglu_matvec_add_b", (cdiv(c.hidden, 16), bb, 1), &args)?;
+            let (w, xn, gu) = (self.w(&p("gate_up"))?, self.s("xn"), self.s("gu"));
+            self.project(Kind::Set, w, xn, gu, gu_rows, c.hidden, b)?;
+            let (w, x) = (self.w(&p("mlp.down_proj.weight"))?, self.s("x"));
+            self.project(Kind::SwiGlu, w, gu, x, c.hidden, c.intermediate, b)?;
         }
         let head = if c.tied {
             "model.embed_tokens.weight"
@@ -337,15 +388,8 @@ impl GpuBatch {
             eps,
         ];
         self.gpu.launch("rmsnorm_b", (bu, 1, 1), &args)?;
-        let args = [
-            self.w(head)?,
-            self.s("xn"),
-            self.s("logits"),
-            i(c.vocab),
-            i(c.hidden),
-            i(b),
-        ];
-        self.gpu.launch("matvec_b", (cdiv(c.vocab, 16), bb, 1), &args)?;
+        let (w, xn, logits) = (self.w(head)?, self.s("xn"), self.s("logits"));
+        self.project(Kind::Set, w, xn, logits, c.vocab, c.hidden, b)?;
         let args = [self.s("logits"), self.s("best"), self.s("at"), i(c.vocab), i(nb)];
         self.gpu.launch("argmax_blocks_b", (nb as u32, bu, 1), &args)?;
         let args = [self.s("best"), self.s("at"), tokens, i(nb)];
@@ -617,6 +661,18 @@ mod tests {
                 "every request fed its prompt and all but its last token"
             );
         }
+    }
+
+    #[test]
+    fn split_k_gives_small_projections_parts() {
+        // SmolLM2-135M's projections at one block of 16 sequences: (rows, columns) -> (columns a part, parts)
+        assert_eq!(split_k(576, 1536, 1), (256, 6)); // down: 36 tiles, 6 parts
+        assert_eq!(split_k(576, 576, 1), (128, 5)); // output projection
+        assert_eq!(split_k(960, 576, 1), (192, 3)); // q/k/v
+        assert_eq!(split_k(3072, 576, 1), (320, 2)); // gate/up
+        assert_eq!(split_k(49152, 576, 1), (576, 1)); // the output layer: enough tiles already
+        assert_eq!(split_k(576, 1536, 2), (512, 3)); // a second block of sequences, half the parts
+        assert_eq!(split_k(32, 32, 1), (64, 1)); // narrower than one part
     }
 
     #[test]
