@@ -606,10 +606,11 @@ fn cpu_greedy(model: &Model, prompt: &[u32], n: usize) -> Result<Vec<u32>> {
 }
 
 /// L8: requests served in batches on the GPU (llama_batch.nova's kernels): each request's tokens against its
-/// tokens decoded alone on the CPU, every step's logits too at a batch of 8, then throughput at batch sizes 1 to 32
+/// tokens decoded alone on the CPU, every output's logits too at a batch of 8, then throughput and time to the first
+/// token at batch sizes 1 to 32, each with prompts fed whole (prefill) and one token a step
 #[cfg(target_os = "linux")]
 fn gpu_serve(file: &Path, kernels: &Path, n: usize) -> Result<()> {
-    use novalm::gpu_batch::{GpuBatch, serve};
+    use novalm::gpu_batch::{GpuBatch, Served, serve};
     let model = Model::new(WeightsFile::open(file)?)?;
     let tokenizer = Tokenizer::from_json(model.weights().tokenizer()?)?;
     let requests = serve_requests(&tokenizer, n);
@@ -619,8 +620,9 @@ fn gpu_serve(file: &Path, kernels: &Path, n: usize) -> Result<()> {
         .max()
         .unwrap_or(1);
     let max_batch = 32usize.min(n.max(1));
+    let max_rows = 256;
     let blocks = max_batch * capacity.div_ceil(novalm::gpu_batch::BLOCK_TOKENS);
-    let mut gpu = GpuBatch::new(&model, kernels, max_batch, capacity, blocks)?;
+    let mut gpu = GpuBatch::new(&model, kernels, max_batch, max_rows, capacity, blocks)?;
     // Each request decoded alone on the CPU: the tokens every batched run must give
     let reference: Vec<Vec<u32>> = requests
         .iter()
@@ -629,7 +631,7 @@ fn gpu_serve(file: &Path, kernels: &Path, n: usize) -> Result<()> {
     let generated: usize = requests.iter().map(|r| r.max_tokens).sum();
     println!(
         "{}: {n} requests (prompts of {} to {} tokens, {} to {} to generate, {generated} in all); {blocks} blocks of {} \
-         positions, up to {max_batch} sequences a step",
+         positions, up to {max_batch} sequences and {max_rows} rows a step",
         file.display(),
         requests.iter().map(|r| r.prompt.len()).min().unwrap_or(0),
         requests.iter().map(|r| r.prompt.len()).max().unwrap_or(0),
@@ -638,22 +640,29 @@ fn gpu_serve(file: &Path, kernels: &Path, n: usize) -> Result<()> {
         novalm::gpu_batch::BLOCK_TOKENS
     );
 
-    // Every step's logits at a batch of 8, each sequence against the CPU's forward pass on its own cache
+    // Every output's logits at a batch of 8, prompts whole: each request's CPU forward pass fed up to the output's
+    // position on its own cache, then compared
     gpu.admit = 8.min(max_batch);
     let mut caches: Vec<KvCache> = requests
         .iter()
         .map(|r| KvCache::new(&model.config, r.prompt.len() + r.max_tokens))
         .collect();
+    let mut cpu_fed = vec![0usize; n];
     let mut worst = 0.0f32;
-    let mut check = |g: &GpuBatch, request: usize, pos: usize, slot: usize| -> std::result::Result<(), novalm::Error> {
+    let mut check = |g: &GpuBatch, request: usize, pos: usize, o: usize| -> std::result::Result<(), novalm::Error> {
         let r = &requests[request];
-        let token = if pos < r.prompt.len() {
-            r.prompt[pos]
-        } else {
-            reference[request][pos - r.prompt.len()]
-        };
-        let cpu = model.forward(token, &mut caches[request])?;
-        let got = g.logits(slot)?;
+        let mut cpu = Vec::new();
+        while cpu_fed[request] <= pos {
+            let q = cpu_fed[request];
+            let token = if q < r.prompt.len() {
+                r.prompt[q]
+            } else {
+                reference[request][q - r.prompt.len()]
+            };
+            cpu = model.forward(token, &mut caches[request])?;
+            cpu_fed[request] += 1;
+        }
+        let got = g.logits(o)?;
         let top = cpu.iter().fold(0.0f32, |m, x| m.max(x.abs()));
         let diff = cpu.iter().zip(&got).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
         worst = worst.max(diff / top);
@@ -662,32 +671,48 @@ fn gpu_serve(file: &Path, kernels: &Path, n: usize) -> Result<()> {
     let checked = serve(&mut gpu, &requests, Some(&mut check))?;
     let same = checked.outputs.iter().zip(&reference).filter(|(a, b)| a == b).count();
     println!(
-        "batch of 8, every step checked: logits within {worst:.2e} of the CPU's (relative), {same} of {n} requests \
-         the CPU's tokens, {} steps, {:.1} sequences a step",
-        checked.steps,
-        checked.batch_sum as f64 / checked.steps as f64
+        "batch of 8, prompts whole, every output checked: logits within {worst:.2e} of the CPU's (relative), {same} \
+         of {n} requests the CPU's tokens, {} steps",
+        checked.steps
     );
     let mut ok = same == n && worst <= 1e-3;
 
-    // Throughput: the same requests at each batch size, a warm-up run (capturing its CUDA graphs) then a timed one
-    println!("batch  steps  mean batch  tokens/s (fed)  generated/s  requests the CPU's");
+    // Throughput and time to the first token: the same requests at each batch size, prompts whole and one token a
+    // step, each a warm-up run (capturing its CUDA graphs) then a timed one
+    let mean_ms = |r: &Served| 1e3 * r.first_token.iter().sum::<f64>() / r.first_token.len().max(1) as f64;
+    println!("            prompts whole (prefill)                  prompts one token a step");
+    println!("batch  steps  tokens/s  generated/s  first token     steps  tokens/s  generated/s  first token");
     for b in [1usize, 2, 4, 8, 16, 32] {
         if b > max_batch {
             break;
         }
         gpu.admit = b;
-        serve(&mut gpu, &requests, None)?;
-        let run = serve(&mut gpu, &requests, None)?;
-        let same = run.outputs.iter().zip(&reference).filter(|(a, b)| a == b).count();
-        ok &= same == n;
+        let mut runs = Vec::new();
+        for prefill in [max_rows, 1] {
+            gpu.prefill = prefill;
+            serve(&mut gpu, &requests, None)?;
+            let run = serve(&mut gpu, &requests, None)?;
+            ok &= run.outputs == reference;
+            runs.push(run);
+        }
+        let (a, c) = (&runs[0], &runs[1]);
         println!(
-            "{b:>5}  {:>5}  {:>10.1}  {:>14.1}  {:>11.1}  {same} of {n}",
-            run.steps,
-            run.batch_sum as f64 / run.steps as f64,
-            run.tokens as f64 / run.seconds,
-            generated as f64 / run.seconds
+            "{b:>5}  {:>5}  {:>8.1}  {:>11.1}  {:>8.2} ms     {:>5}  {:>8.1}  {:>11.1}  {:>8.2} ms",
+            a.steps,
+            a.tokens as f64 / a.seconds,
+            generated as f64 / a.seconds,
+            mean_ms(a),
+            c.steps,
+            c.tokens as f64 / c.seconds,
+            generated as f64 / c.seconds,
+            mean_ms(c)
         );
     }
+    gpu.prefill = max_rows;
+    println!(
+        "every run's requests the CPU's tokens: {}",
+        if ok { "yes" } else { "NO" }
+    );
     if !ok {
         return Err("batched serving on the GPU differs from the CPU".into());
     }
