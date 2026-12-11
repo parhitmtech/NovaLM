@@ -10,6 +10,8 @@
 //! token a step, so a request can join while others are generating (continuous batching); a finished request gives
 //! its slot and its blocks back.
 
+#![cfg(target_os = "linux")]
+
 use crate::Error;
 use crate::gpu::{Arg, Buffer, Gpu, Graph, cdiv, split_plan, upload_weights};
 use crate::model::{Config, Model};
