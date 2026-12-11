@@ -4,11 +4,11 @@
 //! [`GpuBatch`] holds the weights, the pool, and up to `max_batch` slots. A step decodes one token for each of the
 //! first B slots: the host writes each slot's token (a prompt's, or the one it generated last), the kernels run (one
 //! CUDA graph per batch size, captured the first time that size steps), and the B chosen tokens come back, four bytes
-//! each. A projection reads each weight once a step for the whole batch, so a step's cost grows far more slowly than
-//! B. [`serve`] runs requests through it: a request is admitted when a slot is free and its worst case (its prompt
-//! and all it may generate) fits in the free blocks, as the L4 scheduler's Reserve policy admits; prompts are fed one
-//! token a step, so a request can join while others are generating (continuous batching); a finished request gives
-//! its slot and its blocks back.
+//! each. A projection is a matrix product, a 16 x 16 tile of rows by sequences a program, reading each weight once a
+//! step for every 16 sequences, so a step's cost grows far more slowly than B. [`serve`] runs requests through it: a
+//! request is admitted when a slot is free and its worst case (its prompt and all it may generate) fits in the free
+//! blocks, as the L4 scheduler's Reserve policy admits; prompts are fed one token a step, so a request can join while
+//! others are generating (continuous batching); a finished request gives its slot and its blocks back.
 
 #![cfg(target_os = "linux")]
 
@@ -237,7 +237,7 @@ impl GpuBatch {
                 i(c.hidden),
                 i(b),
             ];
-            self.gpu.launch("matvec_b", (qkv as u32, bb, 1), &args)?;
+            self.gpu.launch("matvec_b", (cdiv(qkv, 16), bb, 1), &args)?;
             let args = [
                 self.s("qkv"),
                 cos,
@@ -294,7 +294,7 @@ impl GpuBatch {
                 i(c.heads * hd),
                 i(b),
             ];
-            self.gpu.launch("matvec_add_b", (c.hidden as u32, bb, 1), &args)?;
+            self.gpu.launch("matvec_add_b", (cdiv(c.hidden, 16), bb, 1), &args)?;
             let args = [
                 self.s("x"),
                 self.w(&p("post_attention_layernorm.weight"))?,
@@ -312,7 +312,7 @@ impl GpuBatch {
                 i(c.hidden),
                 i(b),
             ];
-            self.gpu.launch("matvec_b", (gu_rows as u32, bb, 1), &args)?;
+            self.gpu.launch("matvec_b", (cdiv(gu_rows, 16), bb, 1), &args)?;
             let args = [
                 self.w(&p("mlp.down_proj.weight"))?,
                 self.s("gu"),
@@ -322,7 +322,7 @@ impl GpuBatch {
                 i(b),
             ];
             self.gpu
-                .launch("swiglu_matvec_add_b", (c.hidden as u32, bb, 1), &args)?;
+                .launch("swiglu_matvec_add_b", (cdiv(c.hidden, 16), bb, 1), &args)?;
         }
         let head = if c.tied {
             "model.embed_tokens.weight"
@@ -345,7 +345,7 @@ impl GpuBatch {
             i(c.hidden),
             i(b),
         ];
-        self.gpu.launch("matvec_b", (c.vocab as u32, bb, 1), &args)?;
+        self.gpu.launch("matvec_b", (cdiv(c.vocab, 16), bb, 1), &args)?;
         let args = [self.s("logits"), self.s("best"), self.s("at"), i(c.vocab), i(nb)];
         self.gpu.launch("argmax_blocks_b", (nb as u32, bu, 1), &args)?;
         let args = [self.s("best"), self.s("at"), tokens, i(nb)];
