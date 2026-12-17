@@ -79,6 +79,16 @@ struct Driver {
     end_capture: unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> CuResult,
     graph_instantiate: unsafe extern "C" fn(*mut *mut c_void, *mut c_void, u64) -> CuResult,
     graph_launch: unsafe extern "C" fn(*mut c_void, *mut c_void) -> CuResult,
+    // Several GPUs (gpu_tp.rs): how many there are, each one's memory reachable from another (NVLink), copies between
+    // them, and events that order one GPU's stream after another's
+    device_count: unsafe extern "C" fn(*mut c_int) -> CuResult,
+    ctx_enable_peer_access: unsafe extern "C" fn(*mut c_void, c_uint) -> CuResult,
+    memcpy_peer_async:
+        unsafe extern "C" fn(DevicePtr, *mut c_void, DevicePtr, *mut c_void, usize, *mut c_void) -> CuResult,
+    memset_d32_async: unsafe extern "C" fn(DevicePtr, c_uint, usize, *mut c_void) -> CuResult,
+    event_create: unsafe extern "C" fn(*mut *mut c_void, c_uint) -> CuResult,
+    event_record: unsafe extern "C" fn(*mut c_void, *mut c_void) -> CuResult,
+    stream_wait_event: unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint) -> CuResult,
 }
 
 impl Driver {
@@ -135,6 +145,13 @@ impl Driver {
             end_capture: sym(handle, "cuStreamEndCapture")?,
             graph_instantiate: sym(handle, "cuGraphInstantiateWithFlags")?,
             graph_launch: sym(handle, "cuGraphLaunch")?,
+            device_count: sym(handle, "cuDeviceGetCount")?,
+            ctx_enable_peer_access: sym(handle, "cuCtxEnablePeerAccess")?,
+            memcpy_peer_async: sym(handle, "cuMemcpyPeerAsync")?,
+            memset_d32_async: sym(handle, "cuMemsetD32Async")?,
+            event_create: sym(handle, "cuEventCreate")?,
+            event_record: sym(handle, "cuEventRecord")?,
+            stream_wait_event: sym(handle, "cuStreamWaitEvent")?,
         })
     }
 
@@ -175,12 +192,19 @@ struct Kernel {
     shared: u32,
 }
 
-/// The GPU: a context on device 0, a stream every launch goes to, and the kernels
+/// A GPU: a context on one device, a stream every launch goes to, and the kernels. Every call makes its context the
+/// thread's current one first, so one thread can drive several GPUs (gpu_tp.rs).
 pub struct Gpu {
     driver: Driver,
     kernels: std::collections::HashMap<String, Kernel>,
+    ctx: *mut c_void,
     stream: *mut c_void,
     pub launches: usize,
+}
+
+/// An event on a GPU's stream: another GPU's stream can wait for it ([`Gpu::wait_for`])
+pub struct Event {
+    event: *mut c_void,
 }
 
 /// A CUDA graph, instantiated: a sequence of launches recorded once and replayed as one
@@ -191,15 +215,32 @@ pub struct Graph {
 impl Gpu {
     /// Device 0, with each kernel NAME of `names` loaded from DIR/NAME.cubin and DIR/NAME.json
     pub fn open(dir: &Path, names: &[&str]) -> Result<Gpu, Error> {
+        Gpu::open_device(dir, names, 0)
+    }
+
+    /// How many GPUs the machine has
+    pub fn count() -> Result<usize, Error> {
         let driver = Driver::open()?;
+        let mut n = 0;
         // SAFETY: driver calls with valid out-pointers
         unsafe {
             driver.check((driver.init)(0), "cuInit")?;
-            let mut device = 0;
-            driver.check((driver.device_get)(&mut device, 0), "cuDeviceGet")?;
-            let mut ctx = std::ptr::null_mut();
+            driver.check((driver.device_count)(&mut n), "cuDeviceGetCount")?;
+        }
+        Ok(n as usize)
+    }
+
+    /// Device `device`, with each kernel NAME of `names` loaded from DIR/NAME.cubin and DIR/NAME.json
+    pub fn open_device(dir: &Path, names: &[&str], device: usize) -> Result<Gpu, Error> {
+        let driver = Driver::open()?;
+        let mut ctx = std::ptr::null_mut();
+        // SAFETY: driver calls with valid out-pointers
+        unsafe {
+            driver.check((driver.init)(0), "cuInit")?;
+            let mut handle = 0;
+            driver.check((driver.device_get)(&mut handle, device as c_int), "cuDeviceGet")?;
             driver.check(
-                (driver.primary_ctx_retain)(&mut ctx, device),
+                (driver.primary_ctx_retain)(&mut ctx, handle),
                 "cuDevicePrimaryCtxRetain",
             )?;
             driver.check((driver.ctx_set_current)(ctx), "cuCtxSetCurrent")?;
@@ -210,6 +251,7 @@ impl Gpu {
         let mut gpu = Gpu {
             driver,
             kernels: Default::default(),
+            ctx,
             stream,
             launches: 0,
         };
@@ -219,7 +261,17 @@ impl Gpu {
         Ok(gpu)
     }
 
+    /// This GPU's context made the thread's current one: every call below begins so
+    fn enter(&self) -> Result<(), Error> {
+        // SAFETY: a context this GPU retained
+        unsafe {
+            self.driver
+                .check((self.driver.ctx_set_current)(self.ctx), "cuCtxSetCurrent")
+        }
+    }
+
     fn load(&mut self, dir: &Path, name: &str) -> Result<(), Error> {
+        self.enter()?;
         let cubin = std::fs::read(dir.join(format!("{name}.cubin"))).map_err(|e| Error::io(&dir.join(name), e))?;
         let meta_path = dir.join(format!("{name}.json"));
         let meta = std::fs::read_to_string(&meta_path).map_err(|e| Error::io(&meta_path, e))?;
@@ -257,6 +309,7 @@ impl Gpu {
     }
 
     pub fn alloc(&self, bytes: usize) -> Result<Buffer, Error> {
+        self.enter()?;
         let mut ptr = 0;
         // SAFETY: a valid out-pointer
         unsafe {
@@ -278,6 +331,7 @@ impl Gpu {
     }
 
     pub fn write<T: Copy>(&self, b: &Buffer, data: &[T]) -> Result<(), Error> {
+        self.enter()?;
         let bytes = std::mem::size_of_val(data);
         assert!(bytes <= b.bytes, "a write past a buffer's end");
         // SAFETY: data is bytes long, and the buffer at least that
@@ -290,6 +344,7 @@ impl Gpu {
     }
 
     pub fn read(&self, b: &Buffer, out: &mut [f32]) -> Result<(), Error> {
+        self.enter()?;
         let bytes = std::mem::size_of_val(out).min(b.bytes);
         // SAFETY: out holds at least bytes
         unsafe {
@@ -301,12 +356,14 @@ impl Gpu {
     }
 
     pub fn free(&self, b: Buffer) {
+        let _ = self.enter();
         // SAFETY: a buffer this GPU allocated, freed once (it is moved in)
         unsafe { (self.driver.mem_free)(b.ptr) };
     }
 
     /// Kernel NAME on a grid, with its arguments in order
     pub fn launch(&mut self, name: &str, grid: (u32, u32, u32), args: &[Arg]) -> Result<(), Error> {
+        self.enter()?;
         let k = self
             .kernels
             .get(name)
@@ -346,12 +403,14 @@ impl Gpu {
     }
 
     pub fn synchronize(&self) -> Result<(), Error> {
+        self.enter()?;
         // SAFETY: no arguments
         unsafe { self.driver.check((self.driver.synchronize)(), "cuCtxSynchronize") }
     }
 
     /// From here to [`Gpu::end_capture`], launches are recorded into a graph instead of run
     pub fn begin_capture(&mut self) -> Result<(), Error> {
+        self.enter()?;
         let d = &self.driver;
         // SAFETY: the stream is this GPU's; mode 2, CU_STREAM_CAPTURE_MODE_RELAXED
         unsafe { d.check((d.begin_capture)(self.stream, 2), "cuStreamBeginCapture") }
@@ -360,6 +419,7 @@ impl Gpu {
     /// The launches since [`Gpu::begin_capture`], as a graph: replayed by [`Gpu::replay`], the same kernels with the
     /// same arguments, as one launch
     pub fn end_capture(&mut self) -> Result<Graph, Error> {
+        self.enter()?;
         let d = &self.driver;
         let mut graph = std::ptr::null_mut();
         // SAFETY: ends the capture begun on this stream; a valid out-pointer
@@ -372,6 +432,7 @@ impl Gpu {
 
     /// A captured graph, run once on the stream
     pub fn replay(&mut self, g: &Graph) -> Result<(), Error> {
+        self.enter()?;
         // SAFETY: an instantiated graph of this context, launched on its stream
         unsafe {
             self.driver
@@ -381,8 +442,107 @@ impl Gpu {
         Ok(())
     }
 
+    /// `out.len()` floats from `offset` floats into a buffer, copied to the host
+    pub fn read_at(&self, b: &Buffer, offset: usize, out: &mut [f32]) -> Result<(), Error> {
+        self.enter()?;
+        assert!((offset + out.len()) * 4 <= b.bytes, "a read past a buffer's end");
+        // SAFETY: out holds out.len() floats, and the buffer at least offset + that
+        unsafe {
+            self.driver.check(
+                (self.driver.memcpy_dtoh)(
+                    out.as_mut_ptr() as *mut c_void,
+                    b.ptr + offset as u64 * 4,
+                    out.len() * 4,
+                ),
+                "cuMemcpyDtoH",
+            )
+        }
+    }
+
+    /// Another GPU's memory made reachable from this one's kernels and copies (over NVLink, where there is one);
+    /// enabling it twice is not an error
+    pub fn reach(&self, other: &Gpu) -> Result<(), Error> {
+        self.enter()?;
+        // SAFETY: the other GPU's retained context; flags 0
+        let r = unsafe { (self.driver.ctx_enable_peer_access)(other.ctx, 0) };
+        if r == 704 {
+            return Ok(()); // CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED
+        }
+        self.driver.check(r, "cuCtxEnablePeerAccess")
+    }
+
+    /// A buffer set to zeros, on the stream (after what is launched before it)
+    pub fn zero(&self, b: &Buffer) -> Result<(), Error> {
+        self.enter()?;
+        // SAFETY: the buffer is this GPU's, b.bytes long
+        unsafe {
+            self.driver.check(
+                (self.driver.memset_d32_async)(b.ptr, 0, b.bytes / 4, self.stream),
+                "cuMemsetD32Async",
+            )
+        }
+    }
+
+    /// `bytes` of another GPU's buffer `from` copied into this one's `to` at `offset` bytes, on this GPU's stream
+    pub fn copy_from(&self, to: &Buffer, offset: usize, other: &Gpu, from: &Buffer, bytes: usize) -> Result<(), Error> {
+        self.enter()?;
+        assert!(
+            offset + bytes <= to.bytes && bytes <= from.bytes,
+            "a copy past a buffer's end"
+        );
+        // SAFETY: both buffers hold the bytes copied; each pointer with its own GPU's context
+        unsafe {
+            self.driver.check(
+                (self.driver.memcpy_peer_async)(
+                    to.ptr + offset as u64,
+                    self.ctx,
+                    from.ptr,
+                    other.ctx,
+                    bytes,
+                    self.stream,
+                ),
+                "cuMemcpyPeerAsync",
+            )
+        }
+    }
+
+    /// An event of this GPU's
+    pub fn event(&self) -> Result<Event, Error> {
+        self.enter()?;
+        let mut event = std::ptr::null_mut();
+        // SAFETY: a valid out-pointer; flags 2, CU_EVENT_DISABLE_TIMING (only ordering is wanted)
+        unsafe {
+            self.driver
+                .check((self.driver.event_create)(&mut event, 2), "cuEventCreate")?
+        };
+        Ok(Event { event })
+    }
+
+    /// The event marks this point of the stream: what is launched before it
+    pub fn record(&self, e: &Event) -> Result<(), Error> {
+        self.enter()?;
+        // SAFETY: an event of this GPU's, on its stream
+        unsafe {
+            self.driver
+                .check((self.driver.event_record)(e.event, self.stream), "cuEventRecord")
+        }
+    }
+
+    /// What is launched on this GPU from here waits for another GPU's event (as last recorded)
+    pub fn wait_for(&self, e: &Event) -> Result<(), Error> {
+        self.enter()?;
+        // SAFETY: a recorded event, any GPU's; flags 0
+        unsafe {
+            self.driver.check(
+                (self.driver.stream_wait_event)(self.stream, e.event, 0),
+                "cuStreamWaitEvent",
+            )
+        }
+    }
+
     /// Wait for everything launched on the stream
     pub fn wait(&self) -> Result<(), Error> {
+        self.enter()?;
         // SAFETY: the stream is this GPU's
         unsafe {
             self.driver
@@ -420,8 +580,8 @@ pub(crate) fn cdiv(a: usize, b: usize) -> u32 {
 
 /// Rows of a layer projection a program takes (llama.nova's matvec kernels, whose columns go 1024 at a time), and of
 /// the output layer: the shapes a sweep on an A100 found fastest (NovaComp's run_sweep.py)
-const ROWS: usize = 1;
-const HEAD_ROWS: usize = 8;
+pub(crate) const ROWS: usize = 1;
+pub(crate) const HEAD_ROWS: usize = 8;
 
 /// Decode attention's parts (llama.nova's attend_split): up to 16 parts of the cache's capacity, each a multiple of
 /// the kernel's 16 positions a step. Returns (positions a part, parts).

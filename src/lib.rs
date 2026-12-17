@@ -25,6 +25,7 @@
 pub mod ffi;
 pub mod gpu;
 pub mod gpu_batch;
+pub mod gpu_tp;
 pub mod json;
 pub mod kv;
 mod map;
@@ -34,6 +35,7 @@ pub mod safetensors;
 pub mod serve;
 pub mod tiny;
 pub mod tokenizer;
+pub mod tp;
 pub mod weights;
 
 pub use kv::{BlockPool, KvCache, KvStore, SeqId};

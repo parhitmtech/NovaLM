@@ -51,13 +51,16 @@ fn main() {
         ["dump", file, dir] => dump(Path::new(file), Path::new(dir)),
         ["gpu-serve", file, kernels] => gpu_serve(Path::new(file), Path::new(kernels), 32),
         ["gpu-serve", file, kernels, "--requests", n] => n.parse().map_err(Into::into).and_then(|n| gpu_serve(Path::new(file), Path::new(kernels), n)),
+        ["gpu-tp", file, kernels] => gpu_tp(Path::new(file), Path::new(kernels), 3, 64),
+        ["gpu-tp", file, kernels, "--ranks", r] => r.parse().map_err(Into::into).and_then(|r| gpu_tp(Path::new(file), Path::new(kernels), r, 64)),
+        ["gpu-tp", file, kernels, "--ranks", r, "--tokens", n] => r.parse::<usize>().map_err(Into::into).and_then(|r| n.parse().map_err(Into::into).map(|n| (r, n))).and_then(|(r, n)| gpu_tp(Path::new(file), Path::new(kernels), r, n)),
         ["gpu-check", file, kernels] => gpu_check(Path::new(file), Path::new(kernels), 64),
         ["gpu-check", file, kernels, "--tokens", n] => n.parse().map_err(Into::into).and_then(|n| gpu_check(Path::new(file), Path::new(kernels), n)),
         ["logits", file, tokens @ ..] if !tokens.is_empty() => logits(Path::new(file), tokens),
         ["generate", file, prompt] => generate(Path::new(file), prompt, 64),
         ["generate", file, prompt, "--tokens", n] => n.parse().map_err(Into::into).and_then(|n| generate(Path::new(file), prompt, n)),
         _ => Err(
-            "usage: novalm fetch REPO DIR | convert DIR OUT.nvw [--f32] | info FILE.nvw | verify FILE.nvw [DIR] | generate FILE.nvw PROMPT [--tokens N] | kv-bench FILE.nvw | plan FILE.nvw BUDGET | serve-bench FILE.nvw BUDGET | rollout-bench FILE.nvw | dump FILE.nvw DIR | gpu-check FILE.nvw KERNELS [--tokens N] | gpu-serve FILE.nvw BATCH_KERNELS [--requests N] | logits FILE.nvw TOKEN... | tiny OUT.nvw [SEED [--bf16]]".into(),
+            "usage: novalm fetch REPO DIR | convert DIR OUT.nvw [--f32] | info FILE.nvw | verify FILE.nvw [DIR] | generate FILE.nvw PROMPT [--tokens N] | kv-bench FILE.nvw | plan FILE.nvw BUDGET | serve-bench FILE.nvw BUDGET | rollout-bench FILE.nvw | dump FILE.nvw DIR | gpu-check FILE.nvw KERNELS [--tokens N] | gpu-serve FILE.nvw BATCH_KERNELS [--requests N] | gpu-tp FILE.nvw TP_KERNELS [--ranks N [--tokens N]] | logits FILE.nvw TOKEN... | tiny OUT.nvw [SEED [--bf16]]".into(),
         ),
     };
     if let Err(e) = result {
@@ -727,6 +730,84 @@ fn gpu_serve(_: &Path, _: &Path, _: usize) -> Result<()> {
 #[cfg(not(target_os = "linux"))]
 fn gpu_check(_: &Path, _: &Path, _: usize) -> Result<()> {
     Err("the GPU forward pass is for Linux, where NVIDIA's driver is libcuda.so.1".into())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn gpu_tp(_: &Path, _: &Path, _: usize, _: usize) -> Result<()> {
+    Err("the GPU forward pass is for Linux, where NVIDIA's driver is libcuda.so.1".into())
+}
+
+// Tensor parallelism (NovaComp's docs/DISTRIBUTED.md, P4b): the model split over `ranks` GPUs against one GPU. First
+// step by step, both given the same tokens (the prompt, then one GPU's choices): the logits, and the token each
+// chose. Then each generating on its own: the tokens, which must be the same, and the rate.
+#[cfg(target_os = "linux")]
+fn gpu_tp(file: &Path, kernels: &Path, ranks: usize, n: usize) -> Result<()> {
+    let model = Model::new(WeightsFile::open(file)?)?;
+    let tokenizer = Tokenizer::from_json(model.weights().tokenizer()?)?;
+    let prompt = tokenizer.encode("The lighthouse keeper climbed the stairs every evening, and");
+    let capacity = prompt.len() + n;
+    let mut one = novalm::gpu::GpuModel::new(&model, kernels, capacity, false)?;
+    let t0 = Instant::now();
+    let mut tp = novalm::gpu_tp::GpuTpModel::new(&model, kernels, capacity, ranks)?;
+    println!(
+        "{}: split over {ranks} GPUs in {:.2} s, {:.1} MiB of weights on each",
+        file.display(),
+        t0.elapsed().as_secs_f64(),
+        tp.weight_bytes() as f64 / (1 << 20) as f64
+    );
+
+    let (mut worst, mut same, mut steps) = (0.0f32, 0, 0);
+    let mut token = prompt[0];
+    for i in 0..capacity - 1 {
+        let a = one.forward(token)?;
+        let b = tp.forward(token)?;
+        let top = a.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        let diff = a.iter().zip(&b).fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
+        worst = worst.max(diff / top);
+        steps += 1;
+        same += usize::from(argmax(&a) == argmax(&b) && Some(argmax(&a) as u32) == tp.next());
+        token = if i + 1 < prompt.len() {
+            prompt[i + 1]
+        } else {
+            argmax(&a) as u32
+        };
+    }
+    println!(
+        "{steps} steps: logits within {worst:.2e} of one GPU's (relative), the same next token at {same} of {steps}"
+    );
+
+    let steps = capacity - 1;
+    one.reset()?;
+    let t = Instant::now();
+    for &p in &prompt {
+        one.step(Some(p))?;
+    }
+    let mut a = vec![one.next()?];
+    while a.len() < n {
+        one.step(None)?;
+        a.push(one.next()?);
+    }
+    let one_rate = steps as f64 / t.elapsed().as_secs_f64();
+    tp.reset()?;
+    let t = Instant::now();
+    for &p in &prompt {
+        tp.step(Some(p))?;
+    }
+    let mut b = vec![tp.next().unwrap()];
+    while b.len() < n {
+        tp.step(None)?;
+        b.push(tp.next().unwrap());
+    }
+    let tp_rate = steps as f64 / t.elapsed().as_secs_f64();
+    println!(
+        "generated {n} tokens: {} ({}); one GPU {one_rate:.1} tokens/s, {ranks} GPUs {tp_rate:.1} tokens/s (every launch made each step, no CUDA graph)",
+        if a == b { "the same tokens" } else { "DIFFERENT tokens" },
+        tokenizer.decode(&b, false).trim()
+    );
+    if a != b {
+        return Err("tensor parallelism gave other tokens than one GPU".into());
+    }
+    Ok(())
 }
 
 // The logits after each of the tokens, fed in order on a contiguous cache: the reference for another forward pass
