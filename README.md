@@ -177,8 +177,10 @@ reference model.
   prompt. Each sample has its own random stream, so a smaller pool changes the time, not the samples (tested).
 - **The trainer's log-probabilities.** Each sampled token carries its log-probability under the model (temperature
   1, f64), whatever temperature drew it. `score` computes the same for given samples, teacher-forced through the
-  same cache, and the two agree exactly (tested against a fresh contiguous cache too). The sampler and the trainer
-  disagree by nothing, where an RL setup that samples with a separate engine has to correct for the gap.
+  same cache, and the two agree exactly (tested against a fresh contiguous cache too). They agree because one CPU code
+  path does both jobs: the same kernels, in the same order. An RL setup that samples with a separate engine, such as a
+  GPU sampler beside a different trainer, does not get this for free and has to correct for the gap; making that case
+  exact is an open problem this does not solve.
 - **A prefix cache tied to the weights.** `PrefixCache` keeps fed prompts, finds a prompt whole or extends the
   longest cached prompt it begins with, and evicts least recently used entries when the pool needs blocks. After an
   update `invalidate` drops the policy's entries (their keys and values are of the old weights). The reference
@@ -200,8 +202,10 @@ prompt again in the second step.
 
 ## Later
 
-int8 and int4 weights (grouped), an int8 KV cache, kernels on GPU (SOL), longer contexts (sliding windows), and the
-budget checked at compile time inside Nova's `@memory`.
+int8 and int4 weights (grouped), an int8 KV cache, longer contexts (sliding windows), and the budget checked at
+compile time inside Nova's `@memory`. The GPU path (`gpu.rs`, `gpu_batch.rs`, `gpu_tp.rs`, running kernels written in
+Nova) is measured in NovaQuantum's docs/KERNELS.md: one 135M model at batch 1 and in small batches, with the CPU's
+greedy tokens (logits within about 1e-5, not the same bits), and no serving engine measured alongside.
 
 ## License
 
